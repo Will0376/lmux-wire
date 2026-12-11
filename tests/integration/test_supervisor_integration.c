@@ -251,6 +251,28 @@ static int read_exact_timeout(int fd, uint8_t *buf, size_t len, int timeout_ms)
     return off == len ? 0 : -1;
 }
 
+static int wait_for_eof(int fd, int timeout_ms)
+{
+    long long end = now_ms() + timeout_ms;
+    uint8_t byte;
+    while (now_ms() < end) {
+        int re = wait_fd_event(fd, POLLIN | POLLHUP | POLLERR | POLLNVAL, 100);
+        if (re & (POLLIN | POLLHUP)) {
+            ssize_t r = read(fd, &byte, sizeof(byte));
+            if (r == 0)
+                return 0;
+            if (r > 0)
+                return -1;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (re & (POLLERR | POLLNVAL))
+            return -1;
+    }
+    return -1;
+}
+
 static int supervisor_unix_exchange(const char *host_sock, const char *target_sock,
                                     int target_first, uint8_t tag)
 {
@@ -10434,6 +10456,481 @@ out:
     return rc;
 }
 
+static int hc2_status_roundtrip(int fd, uint64_t request_id)
+{
+    uint8_t payload[LMUX_HC2_MAX_PAYLOAD];
+    uint16_t type = 0;
+    uint64_t req = 0;
+    uint32_t len = 0;
+    return hc2_send_frame(fd, LMUX_HC2_STATUS_REQUEST, request_id, NULL, 0) < 0 ||
+           hc2_read_frame(fd, &type, &req, payload, &len, 5000) != HC2_READ_OK ||
+           type != LMUX_HC2_STATUS_REPLY || req != request_id ? -1 : 0;
+}
+
+static int status_has_six_acknowledged_services(const char *status)
+{
+    static const char *const names[] = {
+        "console1", "console2", "__exec", "gdb", "rpc", "files"
+    };
+    const char *p = status;
+    size_t i;
+    int acknowledged = 0;
+
+    while ((p = strstr(p, "acknowledged=yes")) != NULL) {
+        acknowledged++;
+        p += strlen("acknowledged=yes");
+    }
+    if (acknowledged != 6)
+        return 0;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char needle[96];
+        snprintf(needle, sizeof(needle), "  %s type=", names[i]);
+        p = strstr(status, needle);
+        if (!p || !strstr(p, "acknowledged=yes"))
+            return 0;
+    }
+    return 1;
+}
+
+static int unix_sequential_overlap_test(const char *host_path,
+                                        const char *target_path,
+                                        unsigned pairs)
+{
+    int h = -1, t = -1;
+    unsigned i;
+
+    t = connect_unix_test(target_path);
+    h = connect_unix_test(host_path);
+    if (h < 0 || t < 0)
+        goto fail;
+    for (i = 0; i < pairs; i++) {
+        uint8_t hmsg[37], tmsg[41], got[41];
+        int next_h = -1, next_t = -1;
+        size_t j;
+        for (j = 0; j < sizeof(hmsg); j++)
+            hmsg[j] = (uint8_t)(i * 17u + j * 29u);
+        for (j = 0; j < sizeof(tmsg); j++)
+            tmsg[j] = (uint8_t)(0xffu - i * 13u - j * 31u);
+        if (write_all(h, hmsg, sizeof(hmsg)) < 0 ||
+            read_exact_timeout(t, got, sizeof(hmsg), 5000) < 0 ||
+            memcmp(got, hmsg, sizeof(hmsg)) != 0 ||
+            write_all(t, tmsg, sizeof(tmsg)) < 0 ||
+            read_exact_timeout(h, got, sizeof(tmsg), 5000) < 0 ||
+            memcmp(got, tmsg, sizeof(tmsg)) != 0)
+            goto fail;
+        if (i + 1 == pairs)
+            break;
+
+        /* Queue both sides of the next pair before retiring the current pair.
+         * This makes poll snapshots overlap binding-slot and FD reuse. */
+        if (i & 1) {
+            next_h = connect_unix_test(host_path);
+            next_t = connect_unix_test(target_path);
+        } else {
+            next_t = connect_unix_test(target_path);
+            next_h = connect_unix_test(host_path);
+        }
+        if (next_h < 0 || next_t < 0) {
+            if (next_h >= 0) close(next_h);
+            if (next_t >= 0) close(next_t);
+            goto fail;
+        }
+        (void)shutdown(h, SHUT_RDWR);
+        (void)shutdown(t, SHUT_RDWR);
+        close(h);
+        close(t);
+        h = next_h;
+        t = next_t;
+    }
+    close(h);
+    close(t);
+    return 0;
+fail:
+    if (h >= 0) close(h);
+    if (t >= 0) close(t);
+    return -1;
+}
+
+static int unix_full_duplex_backpressure_test(const char *host_path,
+                                              const char *target_path)
+{
+    enum { DATA_LEN = 512 * 1024 };
+    uint8_t *h_to_t = NULL, *t_to_h = NULL, *at_h = NULL, *at_t = NULL;
+    size_t h_sent = 0, t_sent = 0, h_got = 0, t_got = 0, i;
+    uint8_t overflow;
+    int h = -1, t = -1, h_shut = 0, t_shut = 0;
+    int h_eof = 0, t_eof = 0, rc = -1, small = 4096;
+    int saved_errno = 0;
+    const char *where = "setup";
+    long long end = now_ms() + 30000;
+
+    h_to_t = malloc(DATA_LEN);
+    t_to_h = malloc(DATA_LEN);
+    at_h = malloc(DATA_LEN);
+    at_t = malloc(DATA_LEN);
+    if (!h_to_t || !t_to_h || !at_h || !at_t)
+        goto out;
+    for (i = 0; i < DATA_LEN; i++) {
+        h_to_t[i] = (uint8_t)(i * 37u + (i >> 5));
+        t_to_h[i] = (uint8_t)(0xffu - i * 43u - (i >> 7));
+    }
+    h = connect_unix_test(host_path);
+    t = connect_unix_test(target_path);
+    if (h < 0 || t < 0)
+        goto out;
+    (void)setsockopt(h, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    (void)setsockopt(h, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    (void)setsockopt(t, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    (void)setsockopt(t, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+
+    /* Fill both directions before consuming either one. On a correct bridge
+     * this reaches real backpressure; it must never discard a consumed LMUX
+     * chunk merely because the local Unix socket is temporarily full. */
+    where = "initial backpressure fill";
+    for (;;) {
+        int blocked = 0;
+        ssize_t n;
+        if (h_sent < DATA_LEN) {
+            n = write(h, h_to_t + h_sent, DATA_LEN - h_sent);
+            if (n > 0)
+                h_sent += (size_t)n;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                blocked++;
+            else if (n < 0 && errno != EINTR)
+                goto out;
+        } else {
+            blocked++;
+        }
+        if (t_sent < DATA_LEN) {
+            n = write(t, t_to_h + t_sent, DATA_LEN - t_sent);
+            if (n > 0)
+                t_sent += (size_t)n;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                blocked++;
+            else if (n < 0 && errno != EINTR)
+                goto out;
+        } else {
+            blocked++;
+        }
+        if (blocked == 2)
+            break;
+    }
+
+    where = "full-duplex drain and half-close";
+    while (now_ms() < end && !(h_eof && t_eof)) {
+        struct pollfd pf[2];
+        int progress = 0;
+        ssize_t n;
+
+        if (h_sent < DATA_LEN) {
+            n = write(h, h_to_t + h_sent, DATA_LEN - h_sent);
+            if (n > 0) {
+                h_sent += (size_t)n;
+                progress = 1;
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                goto out;
+            }
+        }
+        if (t_sent < DATA_LEN) {
+            n = write(t, t_to_h + t_sent, DATA_LEN - t_sent);
+            if (n > 0) {
+                t_sent += (size_t)n;
+                progress = 1;
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                goto out;
+            }
+        }
+        /* First prove lossless delivery under backpressure without involving
+         * close propagation.  Only then half-close both directions. */
+        if (h_sent == DATA_LEN && t_sent == DATA_LEN &&
+            h_got == DATA_LEN && t_got == DATA_LEN && !h_shut) {
+            if (shutdown(h, SHUT_WR) < 0)
+                goto out;
+            h_shut = 1;
+            progress = 1;
+            if (shutdown(t, SHUT_WR) < 0)
+                goto out;
+            t_shut = 1;
+            progress = 1;
+        }
+        if (!h_eof) {
+            n = h_got < DATA_LEN ?
+                read(h, at_h + h_got, DATA_LEN - h_got) :
+                read(h, &overflow, 1);
+            if (n > 0) {
+                if (h_got == DATA_LEN)
+                    goto out;
+                h_got += (size_t)n;
+                progress = 1;
+            } else if (n == 0) {
+                h_eof = 1;
+                progress = 1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                goto out;
+            }
+        }
+        if (!t_eof) {
+            n = t_got < DATA_LEN ?
+                read(t, at_t + t_got, DATA_LEN - t_got) :
+                read(t, &overflow, 1);
+            if (n > 0) {
+                if (t_got == DATA_LEN)
+                    goto out;
+                t_got += (size_t)n;
+                progress = 1;
+            } else if (n == 0) {
+                t_eof = 1;
+                progress = 1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                goto out;
+            }
+        }
+        if (!progress) {
+            pf[0].fd = h;
+            pf[0].events = POLLIN | (h_sent < DATA_LEN ? POLLOUT : 0);
+            pf[0].revents = 0;
+            pf[1].fd = t;
+            pf[1].events = POLLIN | (t_sent < DATA_LEN ? POLLOUT : 0);
+            pf[1].revents = 0;
+            if (poll(pf, 2, 100) < 0 && errno != EINTR)
+                goto out;
+        }
+    }
+    if (h_sent != DATA_LEN || t_sent != DATA_LEN ||
+        h_got != DATA_LEN || t_got != DATA_LEN || !h_eof || !t_eof ||
+        memcmp(at_h, t_to_h, DATA_LEN) != 0 ||
+        memcmp(at_t, h_to_t, DATA_LEN) != 0) {
+        fprintf(stderr,
+                "unix backpressure mismatch sent=%zu/%zu got=%zu/%zu eof=%d/%d\n",
+                h_sent, t_sent, h_got, t_got, h_eof, t_eof);
+        goto out;
+    }
+    rc = 0;
+out:
+    saved_errno = errno;
+    if (rc < 0)
+        fprintf(stderr,
+                "unix backpressure failed where=%s errno=%d sent=%zu/%zu got=%zu/%zu shut=%d/%d eof=%d/%d\n",
+                where, saved_errno, h_sent, t_sent, h_got, t_got,
+                h_shut, t_shut, h_eof, t_eof);
+    if (h >= 0) close(h);
+    if (t >= 0) close(t);
+    free(h_to_t); free(t_to_h); free(at_h); free(at_t);
+    return rc;
+}
+
+static int unix_half_close_response_test(const char *host_path,
+                                         const char *target_path,
+                                         int host_initiates)
+{
+    uint8_t request[8193], response[12289], got[12289];
+    int h = -1, t = -1, requester, responder;
+    size_t i;
+
+    for (i = 0; i < sizeof(request); i++)
+        request[i] = (uint8_t)(i * 53u + (i >> 4));
+    for (i = 0; i < sizeof(response); i++)
+        response[i] = (uint8_t)(0xffu - i * 47u - (i >> 6));
+    if (host_initiates) {
+        h = connect_unix_test(host_path);
+        t = connect_unix_test(target_path);
+    } else {
+        t = connect_unix_test(target_path);
+        h = connect_unix_test(host_path);
+    }
+    if (h < 0 || t < 0)
+        goto fail;
+    requester = host_initiates ? h : t;
+    responder = host_initiates ? t : h;
+    if (write_all(requester, request, sizeof(request)) < 0 ||
+        shutdown(requester, SHUT_WR) < 0 ||
+        read_exact_timeout(responder, got, sizeof(request), 10000) < 0 ||
+        memcmp(got, request, sizeof(request)) != 0 ||
+        wait_for_eof(responder, 5000) < 0 ||
+        write_all(responder, response, sizeof(response)) < 0 ||
+        shutdown(responder, SHUT_WR) < 0 ||
+        read_exact_timeout(requester, got, sizeof(response), 10000) < 0 ||
+        memcmp(got, response, sizeof(response)) != 0 ||
+        wait_for_eof(requester, 5000) < 0)
+        goto fail;
+    close(h);
+    close(t);
+    return 0;
+fail:
+    if (h >= 0) close(h);
+    if (t >= 0) close(t);
+    return -1;
+}
+
+static int rpc_unix_hc2_isolation_test(void)
+{
+    char dir[] = "/tmp/lmux-rpc-unix-it-XXXXXX";
+    char carrier[192], control[192], structured[192];
+    char console1[192], console2[192], file_sock[192];
+    char gdb_host[192], gdb_target[192], rpc_host[192], rpc_target[192];
+    char pty1_arg[400], pty2_arg[400], file_arg[400];
+    char gdb_arg[512], rpc_arg[512], status[32768];
+    uint8_t host_bytes[4097], target_bytes[3073], got[4097];
+    pid_t sup = -1, host = -1, worker = -1;
+    int hc2 = -1, h = -1, t = -1, rc = 1;
+    size_t i;
+    const char *where = "setup";
+
+    if (!mkdtemp(dir))
+        return fail("mkdtemp rpc unix");
+    snprintf(carrier, sizeof(carrier), "%s/carrier.sock", dir);
+    snprintf(control, sizeof(control), "%s/control.sock", dir);
+    snprintf(structured, sizeof(structured), "%s/control-v2.sock", dir);
+    snprintf(console1, sizeof(console1), "%s/console1.sock", dir);
+    snprintf(console2, sizeof(console2), "%s/console2.sock", dir);
+    snprintf(file_sock, sizeof(file_sock), "%s/file.sock", dir);
+    snprintf(gdb_host, sizeof(gdb_host), "%s/gdb-host.sock", dir);
+    snprintf(gdb_target, sizeof(gdb_target), "%s/gdb-target.sock", dir);
+    snprintf(rpc_host, sizeof(rpc_host), "%s/rpc-host.sock", dir);
+    snprintf(rpc_target, sizeof(rpc_target), "%s/rpc-target.sock", dir);
+    snprintf(pty1_arg, sizeof(pty1_arg), "console1:%s:/bin/sh", console1);
+    snprintf(pty2_arg, sizeof(pty2_arg), "console2:%s:/bin/sh", console2);
+    snprintf(file_arg, sizeof(file_arg), "files:%s", file_sock);
+    snprintf(gdb_arg, sizeof(gdb_arg), "gdb:%s:%s", gdb_host, gdb_target);
+    snprintf(rpc_arg, sizeof(rpc_arg), "rpc:%s:%s", rpc_host, rpc_target);
+    for (i = 0; i < sizeof(host_bytes); i++)
+        host_bytes[i] = (uint8_t)(i * 37u + (i >> 3));
+    for (i = 0; i < sizeof(target_bytes); i++)
+        target_bytes[i] = (uint8_t)(0xffu - (i * 29u + (i >> 2)));
+
+    setenv("LMUX_SUP_IT_OUTER", "1", 1);
+    sup = spawn_supervisor_with_storage(carrier, NULL);
+    if (sup <= 0)
+        goto out;
+    worker = wait_child_pid(sup, -1, 10000);
+    if (worker <= 0)
+        goto out;
+    host = fork();
+    if (host == 0) {
+        if (getenv("LMUX2_IT_VERBOSE"))
+            execl("build/host/lmuxd", "lmuxd", "--role", "host", "--outer",
+                  "--carrier-connect", carrier, "--control", control,
+                  "--structured-control", structured,
+                  "--pty", pty1_arg, "--pty", pty2_arg,
+                  "--unix", gdb_arg, "--unix", rpc_arg,
+                  "--file", file_arg, "--verbose", (char *)NULL);
+        execl("build/host/lmuxd", "lmuxd", "--role", "host", "--outer",
+              "--carrier-connect", carrier, "--control", control,
+              "--structured-control", structured,
+              "--pty", pty1_arg, "--pty", pty2_arg,
+              "--unix", gdb_arg, "--unix", rpc_arg,
+              "--file", file_arg, (char *)NULL);
+        _exit(127);
+    }
+    if (host <= 0)
+        goto out;
+
+    where = "six-service reconciliation";
+    if (wait_ready_layers(control, 1, 15000, status, sizeof(status)) < 0 ||
+        wait_exec_service_ready(control, 15000, status, sizeof(status)) < 0 ||
+        wait_path_exists(gdb_host, 5000) < 0 ||
+        wait_path_exists(gdb_target, 5000) < 0 ||
+        wait_path_exists(rpc_host, 5000) < 0 ||
+        wait_path_exists(rpc_target, 5000) < 0 ||
+        read_status(control, status, sizeof(status)) < 0 ||
+        !status_has_six_acknowledged_services(status))
+        goto out;
+
+    where = "persistent HC2 owner";
+    hc2 = hc2_connect_hello_retry(structured, 5000);
+    if (hc2 < 0 || hc2_second_client_rejected(structured) < 0 ||
+        hc2_status_roundtrip(hc2, 100) < 0)
+        goto out;
+
+    where = "RPC host-first binary transfer";
+    h = connect_unix_test(rpc_host);
+    if (h < 0 || write_all(h, host_bytes, sizeof(host_bytes)) < 0)
+        goto out;
+    t = connect_unix_test(rpc_target);
+    if (t < 0 ||
+        read_exact_timeout(t, got, sizeof(host_bytes), 10000) < 0 ||
+        memcmp(got, host_bytes, sizeof(host_bytes)) != 0 ||
+        write_all(t, target_bytes, sizeof(target_bytes)) < 0 ||
+        read_exact_timeout(h, got, sizeof(target_bytes), 10000) < 0 ||
+        memcmp(got, target_bytes, sizeof(target_bytes)) != 0 ||
+        hc2_status_roundtrip(hc2, 101) < 0)
+        goto out;
+
+    where = "RPC host-close EOF";
+    close(h);
+    h = -1;
+    if (wait_for_eof(t, 5000) < 0)
+        goto out;
+    close(t);
+    t = -1;
+
+    where = "RPC target-first reconnect";
+    t = connect_unix_test(rpc_target);
+    if (t < 0 || write_all(t, target_bytes, sizeof(target_bytes)) < 0)
+        goto out;
+    h = connect_unix_test(rpc_host);
+    if (h < 0 ||
+        read_exact_timeout(h, got, sizeof(target_bytes), 10000) < 0 ||
+        memcmp(got, target_bytes, sizeof(target_bytes)) != 0 ||
+        write_all(h, host_bytes, sizeof(host_bytes)) < 0 ||
+        read_exact_timeout(t, got, sizeof(host_bytes), 10000) < 0 ||
+        memcmp(got, host_bytes, sizeof(host_bytes)) != 0)
+        goto out;
+
+    where = "RPC target-close EOF";
+    close(t);
+    t = -1;
+    if (wait_for_eof(h, 5000) < 0)
+        goto out;
+    close(h);
+    h = -1;
+
+    where = "GDB unaffected while HC2 held";
+    if (supervisor_unix_exchange(gdb_host, gdb_target, 0, 0x47) < 0 ||
+        hc2_status_roundtrip(hc2, 102) < 0)
+        goto out;
+
+    where = "RPC sequential overlapping pairs";
+    if (unix_sequential_overlap_test(rpc_host, rpc_target, 20) < 0 ||
+        hc2_status_roundtrip(hc2, 103) < 0)
+        goto out;
+
+    where = "RPC full-duplex backpressure and half-close";
+    if (unix_half_close_response_test(rpc_host, rpc_target, 1) < 0 ||
+        unix_half_close_response_test(rpc_host, rpc_target, 0) < 0 ||
+        unix_full_duplex_backpressure_test(rpc_host, rpc_target) < 0 ||
+        hc2_status_roundtrip(hc2, 104) < 0)
+        goto out;
+
+    rc = 0;
+out:
+    if (rc) {
+        fprintf(stderr, "rpc_unix_hc2_isolation where=%s worker=%ld\n",
+                where, (long)worker);
+        if (read_status(control, status, sizeof(status)) == 0)
+            dump_excerpt("rpc unix final status", status);
+    }
+    if (h >= 0) close(h);
+    if (t >= 0) close(t);
+    if (hc2 >= 0) close(hc2);
+    stop_pid(host);
+    stop_pid(sup);
+    if (rc == 0 &&
+        (path_exists_now(carrier) || path_exists_now(control) ||
+         path_exists_now(structured) || path_exists_now(console1) ||
+         path_exists_now(console2) || path_exists_now(file_sock) ||
+         path_exists_now(gdb_host) || path_exists_now(gdb_target) ||
+         path_exists_now(rpc_host) || path_exists_now(rpc_target))) {
+        fprintf(stderr, "rpc_unix_hc2_isolation socket cleanup incomplete\n");
+        rc = 1;
+    }
+    unlink(carrier); unlink(control); unlink(structured);
+    unlink(console1); unlink(console2); unlink(file_sock);
+    unlink(gdb_host); unlink(gdb_target); unlink(rpc_host); unlink(rpc_target);
+    rmdir(dir);
+    return rc;
+}
+
 static int structured_control_test(void)
 {
     char dir[] = "/tmp/lmux-structured-it-XXXXXX";
@@ -14274,6 +14771,8 @@ int main(int argc, char **argv)
         setenv("LMUX_SUP_IT_OUTER", "1", 1);
         return structured_control_test() ? 1 : 0;
     }
+    if (getenv("LMUX_SUP_IT_ONLY_RPC_UNIX"))
+        return rpc_unix_hc2_isolation_test() ? 1 : 0;
     if (getenv("LMUX_SUP_IT_ONLY_STRUCTURED_CONCURRENT")) {
         setenv("LMUX_SUP_IT_OUTER", "1", 1);
         return structured_concurrent_exec_test() ? 1 : 0;

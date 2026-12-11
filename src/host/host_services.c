@@ -231,13 +231,19 @@ int v2_host_stream_has_endpoint_binding(struct v2_host_service services[V2_MAX_S
 }
 
 void v2_host_service_bind_fd_to_stream(struct v2_host_service *s,
-                                       uint64_t stream_id, int fd)
+                                       uint64_t stream_id, int fd,
+                                       uint64_t pair_id)
 {
     int i;
     for (i = 0; i < V2_MAX_BINDINGS; i++) {
         if (s->bindings[i].fd < 0) {
             s->bindings[i].stream_id = stream_id;
+            s->bindings[i].pair_id = pair_id;
             s->bindings[i].fd = fd;
+            s->bindings[i].local_eof = 0;
+            s->bindings[i].write_shutdown = 0;
+            s->bindings[i].from_local_bytes = 0;
+            s->bindings[i].to_local_bytes = 0;
             s->last_stream_id = stream_id;
             return;
         }

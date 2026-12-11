@@ -742,6 +742,36 @@ size_t lmux2_stream_read(struct lmux2_conn *c, uint64_t stream_id,
     return done;
 }
 
+size_t lmux2_stream_peek(const struct lmux2_conn *c, uint64_t stream_id,
+                         const uint8_t **buf)
+{
+    const struct lmux2_stream *s = lmux2_find_stream_const(c, stream_id);
+    if (!s || !buf) {
+        if (buf)
+            *buf = NULL;
+        return 0;
+    }
+    return ring_peek_linear(&s->rx, buf);
+}
+
+size_t lmux2_stream_consume(struct lmux2_conn *c, uint64_t stream_id,
+                            size_t len)
+{
+    struct lmux2_stream *s = lmux2_find_stream(c, stream_id);
+    if (!s)
+        return 0;
+    if (len > s->rx.len)
+        len = s->rx.len;
+    if (!len)
+        return 0;
+    ring_drop(&s->rx, len);
+    s->recv_consumed += len;
+    c->conn_rx_consumed += len;
+    (void)advertise_stream_limit(s);
+    (void)advertise_conn_limit(c);
+    return len;
+}
+
 size_t lmux2_stream_rx_len(const struct lmux2_conn *c, uint64_t stream_id)
 {
     const struct lmux2_stream *s = lmux2_find_stream_const(c, stream_id);

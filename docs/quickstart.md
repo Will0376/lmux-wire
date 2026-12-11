@@ -22,8 +22,9 @@ limits.
 - Host tools are already built under `build/host/`.
 - The target `lmuxd` binary is already installed on the target under
   `/root/lmux/`.
-- The `lmux-start-target.sh` helper is copied next to target `lmuxd`, or you
-  can use the equivalent command shown below.
+- Use `examples/start-target.sh` with `LMUXD` pointing to the installed binary,
+  or the equivalent command below. The legacy `lmux-start-target.sh` can still
+  be copied next to target `lmuxd`.
 - The target is connected to the host through the USB serial carrier.
 - Host commands that reference `build/host/...` are run from the repository
   root.
@@ -36,14 +37,14 @@ On the target:
 
 ```sh
 cd /root/lmux
-./lmux-start-target.sh
+./lmuxd --supervisor --outer --carrier /dev/ttyGS0 --carrier-name primary
 ```
 
-The helper waits for `/dev/ttyGS0` and then execs the supervisor in OUTER mode.
-It is equivalent to starting:
+The supervisor handles device availability through its reopen loop.
+The absolute-path equivalent is:
 
 ```sh
-/root/lmux/lmuxd --supervisor --outer --carrier /dev/ttyGS0
+/root/lmux/lmuxd --supervisor --outer --carrier /dev/ttyGS0 --carrier-name primary
 ```
 
 Leave this running.
@@ -53,10 +54,13 @@ Leave this running.
 On the host, from the repository root:
 
 ```sh
-./start-host.sh
+./examples/start-host.sh
 ```
 
-The script starts host `lmuxd` in the background. That daemon owns the host side
+First prepare carrier permissions and a writable `/run/lmux/`. The reference
+script starts host `lmuxd` in the foreground; use a separate terminal for clients.
+For editable, ignored local copies see [reference launchers](../examples/README.md).
+That daemon owns the host side
 of the LMUX/OUTER connection and creates the local control and service sockets
 under `/run/lmux/`.
 

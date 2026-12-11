@@ -3,9 +3,7 @@
 set -eu
 
 printf '%s\n' '==> shell syntax and whitespace checks'
-sh -n start-host.sh
-sh -n lmux-start-target.sh
-sh -n scripts/gen-version.sh
+sh scripts/check-shell.sh
 git diff --check
 
 printf '%s\n' '==> host build and fast software tests'

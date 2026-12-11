@@ -147,7 +147,12 @@ struct v2_exec_service_state {
 
 struct v2_binding {
     uint64_t stream_id;
+    uint64_t pair_id;
     int fd;
+    int local_eof;
+    int write_shutdown;
+    uint64_t from_local_bytes;
+    uint64_t to_local_bytes;
 };
 
 enum v2_file_state {
@@ -186,6 +191,7 @@ struct v2_service {
     int listen_fd;
     int created_path;
     int pending_fd;
+    uint64_t pending_pair_id;
     uint64_t pending_token;
     uint64_t next_token;
     uint64_t pending_event_token;
@@ -213,6 +219,8 @@ struct v2_app;
 
 void v2_app_log(struct v2_app *a, int verbose, const char *fmt, ...);
 long long v2_now_ms(void);
+uint64_t v2_runtime_next_pair_id(struct v2_app *a);
+uint64_t v2_runtime_incarnation(const struct v2_app *a);
 int v2_runtime_queue_service_event(struct v2_app *a, const struct v2_service *s,
                                    uint8_t event, uint64_t token);
 
@@ -238,7 +246,8 @@ int v2_service_has_active_binding(const struct v2_service *s);
 int v2_service_has_live_stream(const struct lmux2_conn *conn, const struct v2_service *s);
 int v2_stream_has_endpoint_binding(struct v2_service services[V2_MAX_SERVICES],
                                    uint64_t stream_id);
-void v2_service_bind_fd_to_stream(struct v2_service *s, uint64_t stream_id, int fd);
+void v2_service_bind_fd_to_stream(struct v2_service *s, uint64_t stream_id,
+                                  int fd, uint64_t pair_id);
 
 int v2_pty_create_master(struct v2_service *s);
 void v2_pty_spawn_child(struct v2_app *a, struct v2_service *s);

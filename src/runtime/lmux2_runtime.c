@@ -67,6 +67,7 @@ struct v2_app {
     int factories_reported;
     int peer_restart_converging;
     uint64_t next_service_id;
+    uint64_t next_pair_id;
     unsigned long long connection_recreated_count;
     unsigned long long connection_established_count;
     unsigned long long peer_restart_count;
@@ -205,6 +206,19 @@ long long v2_now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+uint64_t v2_runtime_next_pair_id(struct v2_app *a)
+{
+    uint64_t id = ++a->next_pair_id;
+    if (!id)
+        id = ++a->next_pair_id;
+    return id;
+}
+
+uint64_t v2_runtime_incarnation(const struct v2_app *a)
+{
+    return a->conn.local_conn_id;
 }
 
 #define now_ms v2_now_ms
@@ -992,19 +1006,74 @@ static int stream_can_send_endpoint_data(const struct v2_app *a, uint64_t stream
     return st->state == LMUX2_STREAM_OPEN || st->state == LMUX2_STREAM_REMOTE_CLOSED;
 }
 
+static void request_local_close(struct v2_app *a, struct v2_service *s,
+                                struct v2_binding *b, const char *reason)
+{
+    if (b->local_eof || !b->stream_id)
+        return;
+    (void)lmux2_close_stream(&a->conn, b->stream_id);
+    b->local_eof = 1;
+    a->stream_close_count++;
+    log_msg(a, 1,
+            "lmux2 pair local-eof ts=%lld service=%s pair=%llu incarnation=%llu stream=%llu fd=%d reason=%s from_local=%llu to_local=%llu queued_rx=%zu queued_tx=%zu",
+            now_ms(), s->name, (unsigned long long)b->pair_id,
+            (unsigned long long)a->conn.local_conn_id,
+            (unsigned long long)b->stream_id, b->fd, reason,
+            (unsigned long long)b->from_local_bytes,
+            (unsigned long long)b->to_local_bytes,
+            lmux2_stream_rx_len(&a->conn, b->stream_id),
+            lmux2_stream_tx_len(&a->conn, b->stream_id));
+}
+
 static void close_binding(struct v2_app *a, struct v2_service *s, struct v2_binding *b,
                           int send_close)
 {
     uint64_t stream_id = b->stream_id;
+    uint64_t pair_id = b->pair_id;
+    int fd = b->fd;
+    if (fd < 0 && !stream_id)
+        return;
+    if (send_close)
+        request_local_close(a, s, b, "binding-detached");
     if (b->fd >= 0)
         v2_close_fd(&b->fd);
-    if (send_close && stream_id) {
-        (void)lmux2_close_stream(&a->conn, stream_id);
-        a->stream_close_count++;
-        log_msg(a, 1, "lmux2 STREAM_CLOSE sent service=%s stream=%llu binding-detached",
-                s->name, (unsigned long long)stream_id);
-    }
+    log_msg(a, 1,
+            "lmux2 pair removed ts=%lld service=%s pair=%llu incarnation=%llu stream=%llu fd=%d from_local=%llu to_local=%llu queued_rx=%zu queued_tx=%zu",
+            now_ms(), s->name, (unsigned long long)pair_id,
+            (unsigned long long)a->conn.local_conn_id,
+            (unsigned long long)stream_id, fd,
+            (unsigned long long)b->from_local_bytes,
+            (unsigned long long)b->to_local_bytes,
+            lmux2_stream_rx_len(&a->conn, stream_id),
+            lmux2_stream_tx_len(&a->conn, stream_id));
     b->stream_id = 0;
+    b->pair_id = 0;
+    b->local_eof = 0;
+    b->write_shutdown = 0;
+    b->from_local_bytes = 0;
+    b->to_local_bytes = 0;
+}
+
+static int deliver_remote_eof(struct v2_app *a, struct v2_service *s,
+                              struct v2_binding *b)
+{
+    if (b->write_shutdown)
+        return 0;
+    if (shutdown(b->fd, SHUT_WR) < 0 && errno != ENOTCONN) {
+        close_binding(a, s, b, 1);
+        return -1;
+    }
+    b->write_shutdown = 1;
+    log_msg(a, 1,
+            "lmux2 pair remote-eof ts=%lld service=%s pair=%llu incarnation=%llu stream=%llu fd=%d from_local=%llu to_local=%llu queued_rx=%zu queued_tx=%zu",
+            now_ms(), s->name, (unsigned long long)b->pair_id,
+            (unsigned long long)a->conn.local_conn_id,
+            (unsigned long long)b->stream_id, b->fd,
+            (unsigned long long)b->from_local_bytes,
+            (unsigned long long)b->to_local_bytes,
+            lmux2_stream_rx_len(&a->conn, b->stream_id),
+            lmux2_stream_tx_len(&a->conn, b->stream_id));
+    return 0;
 }
 
 static void clear_pending(struct v2_app *a, struct v2_service *s)
@@ -1014,6 +1083,7 @@ static void clear_pending(struct v2_app *a, struct v2_service *s)
         return;
     }
     v2_close_fd(&s->pending_fd);
+    s->pending_pair_id = 0;
     s->pending_token = 0;
 }
 
@@ -1098,8 +1168,17 @@ static void service_handle_open_received(struct v2_app *a, struct lmux2_stream *
         }
         {
             uint64_t token = s->pending_token;
-            v2_service_bind_fd_to_stream(s, st->id, s->pending_fd);
+            uint64_t pair_id = s->pending_pair_id;
+            int fd = s->pending_fd;
+            v2_service_bind_fd_to_stream(s, st->id, s->pending_fd,
+                                         s->pending_pair_id);
+            log_msg(a, 1,
+                    "lmux2 pair attached ts=%lld service=%s pair=%llu incarnation=%llu stream=%llu fd=%d",
+                    now_ms(), s->name, (unsigned long long)pair_id,
+                    (unsigned long long)a->conn.local_conn_id,
+                    (unsigned long long)st->id, fd);
             s->pending_fd = -1;
+            s->pending_pair_id = 0;
             s->pending_token = 0;
             if (token)
                 (void)v2_runtime_queue_service_event(a, s, V2_EVENT_PENDING_CLEARED, token);
@@ -1126,23 +1205,23 @@ static void process_open_received(struct v2_app *a)
 
 static void deliver_stream_rx(struct v2_app *a, struct v2_service *s, struct v2_binding *b)
 {
-    uint8_t buf[256];
+    const uint8_t *buf;
     size_t n;
     if (b->fd < 0)
         return;
-    while ((n = lmux2_stream_read(&a->conn, b->stream_id, buf, sizeof(buf))) > 0) {
-        size_t off = 0;
-        while (off < n) {
-            ssize_t w = write(b->fd, buf + off, n - off);
-            if (w > 0) {
-                off += (size_t)w;
-                continue;
-            }
-            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-                return;
-            close_binding(a, s, b, 1);
-            return;
+    while ((n = lmux2_stream_peek(&a->conn, b->stream_id, &buf)) > 0) {
+        ssize_t w = write(b->fd, buf, n);
+        if (w > 0) {
+            (void)lmux2_stream_consume(&a->conn, b->stream_id, (size_t)w);
+            b->to_local_bytes += (uint64_t)w;
+            continue;
         }
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        close_binding(a, s, b, 1);
+        return;
     }
 }
 
@@ -1163,12 +1242,13 @@ static void collect_endpoint_tx(struct v2_app *a, struct v2_service *s, struct v
         ssize_t r = read(b->fd, buf, space);
         if (r > 0) {
             size_t w = lmux2_stream_write(&a->conn, b->stream_id, buf, (size_t)r);
+            b->from_local_bytes += w;
             if (w < (size_t)r)
                 return;
             continue;
         }
         if (r == 0) {
-            close_binding(a, s, b, 1);
+            request_local_close(a, s, b, "local-read-eof");
             return;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
@@ -1222,10 +1302,28 @@ static void cleanup_terminal_bindings(struct v2_app *a)
             if (b->fd < 0)
                 continue;
             st = lmux2_find_stream(&a->conn, b->stream_id);
-            if (!st || st->state == LMUX2_STREAM_TERMINAL ||
-                st->state == LMUX2_STREAM_RESET ||
-                st->state == LMUX2_STREAM_REMOTE_CLOSED)
-                close_binding(a, s, b, st && st->state == LMUX2_STREAM_REMOTE_CLOSED);
+            if (!st || st->state == LMUX2_STREAM_RESET) {
+                close_binding(a, s, b, 0);
+                continue;
+            }
+            if (st->state == LMUX2_STREAM_REMOTE_CLOSED) {
+                if (lmux2_stream_rx_len(&a->conn, b->stream_id) > 0)
+                    continue;
+                if (deliver_remote_eof(a, s, b) < 0)
+                    continue;
+                if (b->local_eof)
+                    close_binding(a, s, b, 0);
+                continue;
+            }
+            if (st->state == LMUX2_STREAM_TERMINAL) {
+                if (b->local_eof &&
+                    lmux2_stream_rx_len(&a->conn, b->stream_id) > 0)
+                    continue;
+                if (b->local_eof)
+                    (void)deliver_remote_eof(a, s, b);
+                if (b->fd >= 0)
+                    close_binding(a, s, b, 0);
+            }
         }
         if (s->type == V2_SERVICE_PTY && s->active_stream_id) {
             const struct lmux2_stream *st = lmux2_find_stream_const(&a->conn, s->active_stream_id);
@@ -2703,6 +2801,7 @@ static void run_loop(struct v2_app *a)
     while (!a->stop) {
         struct pollfd pfds[64];
         int kind[64], svc[64], bind[64];
+        uint64_t pair[64] = {0};
         nfds_t n = 0, i;
         int endpoint_id;
         long long now = now_ms();
@@ -2841,15 +2940,24 @@ static void run_loop(struct v2_app *a)
                     !((hs->type == V2_SERVICE_PTY || hs->type == V2_SERVICE_FILE) &&
                       v2_host_service_has_active_binding(hs)))
                     add_poll(pfds, kind, svc, bind, &n, hs->listen_fd, POLLIN, 2, (int)i, -1);
-                if (hs->pending_fd >= 0)
-                    add_poll(pfds, kind, svc, bind, &n, hs->pending_fd, 0, 3, (int)i, -1);
+                if (hs->pending_fd >= 0) {
+                    nfds_t at = n;
+                    if (add_poll(pfds, kind, svc, bind, &n, hs->pending_fd,
+                                 0, 3, (int)i, -1) == 0)
+                        pair[at] = hs->pending_pair_id;
+                }
                 for (j = 0; j < V2_MAX_BINDINGS; j++) {
                     struct v2_host_binding *b = &hs->bindings[j];
                     short ev;
                     if (b->fd < 0)
                         continue;
                     ev = (short)v2_host_endpoint_poll_events(&a->conn, b);
-                    add_poll(pfds, kind, svc, bind, &n, b->fd, ev, 4, (int)i, j);
+                    if (ev || !b->local_eof) {
+                        nfds_t at = n;
+                        if (add_poll(pfds, kind, svc, bind, &n, b->fd, ev,
+                                     4, (int)i, j) == 0)
+                            pair[at] = b->pair_id;
+                    }
                 }
                 continue;
             }
@@ -2858,19 +2966,29 @@ static void run_loop(struct v2_app *a)
                 continue;
             if (ts->listen_fd >= 0)
                 add_poll(pfds, kind, svc, bind, &n, ts->listen_fd, POLLIN, 2, (int)i, -1);
-            if (ts->pending_fd >= 0)
-                add_poll(pfds, kind, svc, bind, &n, ts->pending_fd, 0, 3, (int)i, -1);
+            if (ts->pending_fd >= 0) {
+                nfds_t at = n;
+                if (add_poll(pfds, kind, svc, bind, &n, ts->pending_fd, 0,
+                             3, (int)i, -1) == 0)
+                    pair[at] = ts->pending_pair_id;
+            }
             for (j = 0; j < V2_MAX_BINDINGS; j++) {
                 struct v2_binding *b = &ts->bindings[j];
                 short ev = 0;
                 if (b->fd < 0)
                     continue;
-                if (stream_can_send_endpoint_data(a, b->stream_id) &&
+                if (!b->local_eof &&
+                    stream_can_send_endpoint_data(a, b->stream_id) &&
                     lmux2_stream_tx_len(&a->conn, b->stream_id) < LMUX2_STREAM_TX_CAP)
                     ev |= POLLIN;
                 if (lmux2_stream_rx_len(&a->conn, b->stream_id) > 0)
                     ev |= POLLOUT;
-                add_poll(pfds, kind, svc, bind, &n, b->fd, ev, 4, (int)i, j);
+                if (ev || !b->local_eof) {
+                    nfds_t at = n;
+                    if (add_poll(pfds, kind, svc, bind, &n, b->fd, ev,
+                                 4, (int)i, j) == 0)
+                        pair[at] = b->pair_id;
+                }
             }
             if (ts->type == V2_SERVICE_EXEC) {
                 for (j = 0; j < V2_EXEC_MAX_SLOTS; j++) {
@@ -2975,6 +3093,9 @@ static void run_loop(struct v2_app *a)
             } else if (kind[i] == 3) {
                 if (a->role == LMUX2_ROLE_HOST) {
                     struct v2_host_service *s = &a->host.services[svc[i]];
+                    if (s->pending_fd != pfds[i].fd ||
+                        s->pending_pair_id != pair[i])
+                        continue;
                     if (pfds[i].revents & (POLLHUP | POLLERR | POLLNVAL)) {
                         v2_app_log(a, 1,
                                    "lmux2 host pending client abandoned service=%s fd=%d events=0 revents=0x%x",
@@ -2983,6 +3104,9 @@ static void run_loop(struct v2_app *a)
                     }
                 } else {
                     struct v2_service *s = &a->services[svc[i]];
+                    if (s->pending_fd != pfds[i].fd ||
+                        s->pending_pair_id != pair[i])
+                        continue;
                     if (pfds[i].revents & (POLLHUP | POLLERR | POLLNVAL))
                         clear_pending(a, s);
                 }
@@ -2990,25 +3114,33 @@ static void run_loop(struct v2_app *a)
                 if (a->role == LMUX2_ROLE_HOST) {
                     struct v2_host_service *s = &a->host.services[svc[i]];
                     struct v2_host_binding *b = &s->bindings[bind[i]];
+                    if (b->fd != pfds[i].fd || b->pair_id != pair[i])
+                        continue;
                     if (pfds[i].revents & POLLOUT)
                         v2_host_deliver_stream_rx(a, &a->conn, s, b);
                     if (pfds[i].revents & POLLIN)
                         v2_host_collect_endpoint_tx(a, &a->conn, s, b);
                     if (b->fd >= 0 &&
-                        ((pfds[i].revents & (POLLERR | POLLNVAL)) ||
-                         ((pfds[i].revents & POLLHUP) && v2_host_socket_peer_closed(b->fd))))
+                        (pfds[i].revents & (POLLERR | POLLNVAL)))
                         v2_host_close_binding(a, &a->conn, s, b, 1);
+                    else if (b->fd >= 0 && (pfds[i].revents & POLLHUP) &&
+                             v2_host_socket_peer_closed(b->fd))
+                        v2_host_endpoint_local_eof(a, &a->conn, s, b);
                 } else {
                     struct v2_service *s = &a->services[svc[i]];
                     struct v2_binding *b = &s->bindings[bind[i]];
+                    if (b->fd != pfds[i].fd || b->pair_id != pair[i])
+                        continue;
                     if (pfds[i].revents & POLLOUT)
                         deliver_stream_rx(a, s, b);
                     if (pfds[i].revents & POLLIN)
                         collect_endpoint_tx(a, s, b);
                     if (b->fd >= 0 &&
-                        ((pfds[i].revents & (POLLERR | POLLNVAL)) ||
-                         ((pfds[i].revents & POLLHUP) && v2_socket_peer_closed(b->fd))))
+                        (pfds[i].revents & (POLLERR | POLLNVAL)))
                         close_binding(a, s, b, 1);
+                    else if (b->fd >= 0 && (pfds[i].revents & POLLHUP) &&
+                             v2_socket_peer_closed(b->fd))
+                        request_local_close(a, s, b, "local-poll-hup");
                 }
             } else if (kind[i] == 5) {
                 struct v2_service *s = &a->services[svc[i]];

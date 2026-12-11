@@ -238,7 +238,8 @@ int v2_stream_has_endpoint_binding(struct v2_service services[V2_MAX_SERVICES],
     return 0;
 }
 
-void v2_service_bind_fd_to_stream(struct v2_service *s, uint64_t stream_id, int fd)
+void v2_service_bind_fd_to_stream(struct v2_service *s, uint64_t stream_id,
+                                  int fd, uint64_t pair_id)
 {
     struct v2_binding *b = v2_service_alloc_binding(s);
     if (!b) {
@@ -246,6 +247,11 @@ void v2_service_bind_fd_to_stream(struct v2_service *s, uint64_t stream_id, int 
         return;
     }
     b->stream_id = stream_id;
+    b->pair_id = pair_id;
     b->fd = fd;
+    b->local_eof = 0;
+    b->write_shutdown = 0;
+    b->from_local_bytes = 0;
+    b->to_local_bytes = 0;
     s->last_stream_id = stream_id;
 }

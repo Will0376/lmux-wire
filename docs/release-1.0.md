@@ -324,9 +324,7 @@ GDB attach workflow                          hardware verified in P11
 Run from the repository root:
 
 ```sh
-sh -n start-host.sh
-sh -n lmux-start-target.sh
-sh -n scripts/gen-version.sh
+sh scripts/check-shell.sh
 
 git diff --check
 
@@ -352,7 +350,7 @@ target hardware after software gate passes:
 
 ```text
 1. status/reconciliation
-   Procedure: start target supervisor, run start-host.sh, then lmux status.
+   Procedure: start target supervisor, run examples/start-host.sh, then lmux status.
    PASS: OUTER and LMUX established; console1, console2, gdb, files ready.
 
 2. PTY console

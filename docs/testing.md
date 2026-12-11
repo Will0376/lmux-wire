@@ -99,9 +99,7 @@ and mixed-service loop tests.
 `verify-release` runs, in order and fail-fast:
 
 ```sh
-sh -n start-host.sh
-sh -n lmux-start-target.sh
-sh -n scripts/gen-version.sh
+sh scripts/check-shell.sh
 git diff --check
 make clean
 make host

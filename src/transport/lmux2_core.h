@@ -107,6 +107,10 @@ size_t lmux2_stream_write(struct lmux2_conn *c, uint64_t stream_id,
                           const uint8_t *buf, size_t len);
 size_t lmux2_stream_read(struct lmux2_conn *c, uint64_t stream_id,
                          uint8_t *buf, size_t len);
+size_t lmux2_stream_peek(const struct lmux2_conn *c, uint64_t stream_id,
+                         const uint8_t **buf);
+size_t lmux2_stream_consume(struct lmux2_conn *c, uint64_t stream_id,
+                            size_t len);
 
 struct lmux2_stream *lmux2_find_stream(struct lmux2_conn *c, uint64_t stream_id);
 const struct lmux2_stream *lmux2_find_stream_const(const struct lmux2_conn *c,

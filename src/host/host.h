@@ -23,7 +23,12 @@ long long v2_now_ms(void);
 
 struct v2_host_binding {
     uint64_t stream_id;
+    uint64_t pair_id;
     int fd;
+    int local_eof;
+    int write_shutdown;
+    uint64_t from_local_bytes;
+    uint64_t to_local_bytes;
 };
 
 struct v2_desired {
@@ -53,6 +58,7 @@ struct v2_host_service {
     int created_path;
     int internal;
     int pending_fd;
+    uint64_t pending_pair_id;
     uint64_t pending_event_token;
     int supervised;
     uint64_t active_stream_id;
@@ -390,7 +396,8 @@ int v2_host_service_has_active_binding(const struct v2_host_service *s);
 int v2_host_stream_has_endpoint_binding(struct v2_host_service services[V2_MAX_SERVICES],
                                         uint64_t stream_id);
 void v2_host_service_bind_fd_to_stream(struct v2_host_service *s,
-                                       uint64_t stream_id, int fd);
+                                       uint64_t stream_id, int fd,
+                                       uint64_t pair_id);
 
 void v2_host_init(struct v2_host *h);
 void v2_host_cleanup(struct v2_host *h);
@@ -432,6 +439,9 @@ void v2_host_close_binding(struct v2_app *a, struct lmux2_conn *conn,
                            struct v2_host_service *s,
                            struct v2_host_binding *b,
                            int send_close);
+void v2_host_endpoint_local_eof(struct v2_app *a, struct lmux2_conn *conn,
+                                struct v2_host_service *s,
+                                struct v2_host_binding *b);
 int v2_host_service_has_live_stream(const struct lmux2_conn *conn,
                                     const struct v2_host_service *s);
 int v2_host_stream_can_send_endpoint_data(const struct lmux2_conn *conn,

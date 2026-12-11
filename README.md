@@ -153,6 +153,7 @@ Default desired services in the host helper are:
 - `console1`
 - `console2`
 - `gdb`
+- `rpc`
 - `files`
 - `__exec` (internal)
 
@@ -170,6 +171,25 @@ the hardware-verified MCP GDB attach path does not depend on it. Current MCP
 debugging uses `lmux-mcp`, host GDB/MI, a private RSP bridge, and structured
 EXEC to run target `gdbserver` over stdio; `lmuxd` and rendezvous services do
 not parse GDB/MI/RSP.
+
+The default generic RPC rendezvous is configured as:
+
+```sh
+--unix rpc:/run/lmux/rpc.sock:/tmp/lmux-rpc.sock
+```
+
+The host RPC client connects to `/run/lmux/rpc.sock`, and the target RPC helper
+connects to `/tmp/lmux-rpc.sock`. LMUX forwards the resulting full-duplex byte
+stream opaquely: request/response framing and all other RPC protocol semantics
+belong to the applications. The channel is independent of the HC2 structured
+control socket and can be used while `lmux-mcp` remains connected to HC2.
+
+The target helper must support connecting to a Unix socket, or use a separately
+implemented adapter; a helper that only supports `--stdio` is not connected
+automatically. LMUX does not start the helper through EXEC. Local socket, LMUX
+stream, carrier, and application RPC-session lifetimes are distinct, so callers
+must handle explicit connection failure and must not assume transparent recovery
+of application state after a disconnect or worker replacement.
 
 ### FILE
 
@@ -227,13 +247,28 @@ resolved through `/proc/self/exe`.
 > [Shared-console DIRTY deployment](docs/uart-dispatcher.md#shared-console-dirty-deployment)
 > before enabling or relying on UART recovery.
 
-On the host, the helper starts the default topology:
+Repository script layout:
+
+- `examples/`: tracked reference launchers; see [examples/README.md](examples/README.md).
+- `user-scripts/`: ignored machine-local deployment scripts.
+- `scripts/`: tracked CI, build and test infrastructure.
+
+To create a local host launcher (do not overwrite an existing local copy):
 
 ```sh
-./start-host.sh
+mkdir -p user-scripts
+cp -i examples/start-host.sh user-scripts/start-host.sh
+$EDITOR user-scripts/start-host.sh
 ```
 
-It runs roughly:
+Prepare permissions for the carrier and `/run/lmux`, then run:
+
+```sh
+./user-scripts/start-host.sh
+```
+
+The reference launcher runs in the foreground without killing processes or
+removing sockets. It runs roughly:
 
 ```sh
 build/host/lmuxd \
@@ -245,6 +280,7 @@ build/host/lmuxd \
   --pty console1:/run/lmux/console1.sock:/bin/sh \
   --pty console2:/run/lmux/console2.sock:/bin/sh \
   --unix gdb:/run/lmux/gdb.sock:/tmp/lmux-gdb.sock \
+  --unix rpc:/run/lmux/rpc.sock:/tmp/lmux-rpc.sock \
   --file files:/run/lmux/file.sock \
   --verbose
 ```
@@ -326,7 +362,10 @@ control client slot at `/run/lmux/control-v2.sock`, so another structured client
 such as `lmux-mcp` may make it fail with a clear BUSY/error instead of stealing
 ownership.
 
-The checked-in `lmux-start-target.sh` starts the target supervisor in OUTER/1
+The reference `examples/start-target.sh` starts the target supervisor in OUTER/1
+mode with optional named raw or dispatcher standby endpoints. The root
+`lmux-start-target.sh` remains a compatibility launcher for deployment next to
+the target binary. It starts the target supervisor in OUTER/1
 mode using `LMUXD` and `LMUX_CARRIER` overrides. It is a simple BusyBox-friendly
 launcher, not a persistence policy.
 
@@ -448,9 +487,7 @@ window performance tuning.
 Canonical local verification:
 
 ```sh
-sh -n start-host.sh
-sh -n lmux-start-target.sh
-sh -n scripts/gen-version.sh
+sh scripts/check-shell.sh
 git diff --check
 make clean
 make host

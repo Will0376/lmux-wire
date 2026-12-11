@@ -7,3 +7,6 @@
 test_1MiB.bin
 
 /agent-scripts/
+
+# Machine-local deployment scripts (reference launchers live in examples/)
+/user-scripts/

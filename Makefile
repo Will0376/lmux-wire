@@ -154,6 +154,7 @@ test-services: $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/lmux-mcp $(PROCESS
 	$(HOST_DIR)/test_lmux2_integration
 	$(HOST_DIR)/test_lmux2_pty_integration
 	$(HOST_DIR)/test_lmux2_file_integration
+	env LMUX_SUP_IT_ONLY_RPC_UNIX=1 $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_PRIVATE_EXEC=1 $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_STRUCTURED_CONTROL=1 $(HOST_DIR)/test_supervisor_integration
 	GOCACHE=$(GO_CACHE) $(GO) test ./internal/debug ./internal/gdbmi ./internal/hc2 ./internal/mcpapp
@@ -200,9 +201,7 @@ selftest: $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/lmux-uart-dispatch $(HO
 
 verify-release:
 	@sh scripts/with-elapsed.sh verify-release sh -ec '\
-		sh -n start-host.sh; \
-		sh -n lmux-start-target.sh; \
-		sh -n scripts/gen-version.sh; \
+		sh scripts/check-shell.sh; \
 		git diff --check; \
 		$(MAKE) clean; \
 		$(MAKE) host; \
