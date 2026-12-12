@@ -165,6 +165,7 @@ test-services: $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/lmux-mcp $(PROCESS
 	env LMUX_SUP_IT_ONLY_HC2_RECOVERY=1 $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_HC2_FAIRNESS=1 $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_HC2_OPERATOR=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_FILE_GET_IDENTITY=1 $(HOST_DIR)/test_supervisor_integration
 	GOCACHE=$(GO_CACHE) $(GO) test ./internal/debug ./internal/gdbmi ./internal/hc2 ./internal/mcpapp
 	LMUX_MCP_IT=1 GOCACHE=$(GO_CACHE) $(GO) test ./cmd/lmux-mcp
 
@@ -172,7 +173,7 @@ $(HOST_DIR)/test_host_scheduler: $(UNIT_TEST_DIR)/test_host_scheduler.c $(COMMON
 	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -o $@ $(UNIT_TEST_DIR)/test_host_scheduler.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
 
 $(HOST_DIR)/lmuxd-operator-test: $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC) $(LMUX2_RUNTIME_SRC) $(HOST_SUBSYS_HDRS) $(GEN_VERSION) | $(HOST_DIR)
-	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -Wl,--wrap=v2_runtime_stream_write,--wrap=v2_runtime_stream_read -o $@ $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
+	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -Wl,--wrap=v2_runtime_stream_write,--wrap=v2_runtime_stream_read,--wrap=fchown -o $@ $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
 
 test-services: $(HOST_DIR)/lmuxd-operator-test
 
@@ -180,6 +181,14 @@ test-services: $(HOST_DIR)/lmuxd-operator-test
 # Build as the normal user; run the binary in an isolated privileged environment.
 test-hc2-peercred: $(HOST_DIR)/lmuxd $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_HC2_PEERCRED=1 $(HOST_DIR)/test_supervisor_integration
+
+.PHONY: test-file-get-identity test-file-get-peercred
+test-file-get-identity: $(HOST_DIR)/lmuxd-operator-test $(HOST_DIR)/lmuxd $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_FILE_GET_IDENTITY=1 $(HOST_DIR)/test_supervisor_integration
+
+# Strict cross-UID acceptance; isolated privileged Linux runner only.
+test-file-get-peercred: $(HOST_DIR)/lmuxd-operator-test $(HOST_DIR)/lmuxd $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_FILE_GET_PEERCRED=1 $(HOST_DIR)/test_supervisor_integration
 
 .PHONY: test-mcp-admin test-mcp-admin-auth
 test-mcp-admin: host

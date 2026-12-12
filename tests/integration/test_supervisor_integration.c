@@ -11569,6 +11569,419 @@ static int hc2_peercred_acceptance(const char *dir, const char *path,
     return 0;
 }
 
+/* Real HC2 sockets and daemon-owned FILE engine. Faults use only the private
+ * test-driver socketpair, never production HC2 arguments/environment hooks. */
+static int file_get_identity_client(const char *socket_path, const char *src,
+                                    const char *dir, int commands, int index,
+                                    uid_t old_uid, gid_t old_gid, pid_t daemon,
+                                    int production)
+{
+    int fd = -1, old_fd = -1, rc = 1, scenario = -1;
+    uint8_t credential[56], p[LMUX_HC2_MAX_PAYLOAD], state;
+    uint16_t type;
+    uint32_t len;
+    uint64_t op, req;
+    char dst[200], oracle[200], scratch[240], token[32], expected_hash[65], got_hash[65];
+    struct stat before, after, expected_failure;
+    snprintf(oracle, sizeof(oracle), "%s/oracle", dir);
+    if (sha_file_hex(oracle, expected_hash) < 0)
+        return 1;
+    fprintf(stderr, "FILE GET peer pid=%ld uid/euid=%lu/%lu gid/egid=%lu/%lu production=%d\n",
+            (long)getpid(), (unsigned long)getuid(), (unsigned long)geteuid(),
+            (unsigned long)getgid(), (unsigned long)getegid(), production);
+    fd = hc2_connect_hello(socket_path);
+    if (fd < 0 || hc2_session_request(fd, LMUX_HC2_SESSION_OPEN, 1, credential) < 0 ||
+        hc2_test_acquire_owner(fd) < 0)
+        goto out;
+    for (scenario = 0; scenario < (production ? 9 : (index ? 5 : 8)); scenario++) {
+        int existing = (scenario >= 2 && scenario <= 5) || scenario == 8;
+        int failure = scenario >= 3;
+        if (production && scenario >= 3 && scenario <= 7)
+            continue; /* Fault scenarios remain exclusively in the test driver. */
+        if (scenario == 8)
+            failure = 0;
+        snprintf(dst, sizeof(dst), "%s/get-%d-%d", dir, index, scenario);
+        snprintf(token, sizeof(token), "%d-%d", index, scenario);
+        if (scenario == 2 && hc2_test_acquire_owner(fd) < 0)
+            goto out;
+        if (existing) {
+            old_fd = open(dst, O_RDONLY);
+            if (old_fd < 0 || fstat(old_fd, &before) < 0)
+                goto out;
+            expected_failure = before;
+        }
+        if (scenario == 7) {
+            if (symlink(src, dst) < 0 ||
+                hc2_file_start(fd, LMUX_HC2_FILE_GET_START, 10, src, dst) < 0 ||
+                hc2_expect_error(fd, 10, LMUX_HC2_E_INVALID_ARGUMENT) < 0 ||
+                lstat(dst, &after) < 0 || !S_ISLNK(after.st_mode))
+                goto out;
+            unlink(dst);
+            continue;
+        }
+        if (scenario == 6) {
+            snprintf(scratch, sizeof(scratch), "%s/.get-%d-%d.lmux-structured-%ld",
+                     dir, index, scenario, (long)daemon);
+            if (make_file(scratch, 23) < 0 || stat(scratch, &expected_failure) < 0)
+                goto out;
+        }
+        if (((scenario == 1 || scenario == 5) &&
+             hc2_test_command(commands, fd, 'H', 'h') < 0) ||
+            (scenario == 3 && hc2_test_command(commands, fd, 'O', 'o') < 0) ||
+            (scenario == 4 && hc2_test_command(commands, fd, 'B', 'b') < 0))
+            goto out;
+        /* Cover both START encodings, including token lookup after resume. */
+        if (scenario == 0) {
+            if (hc2_file_start(fd, LMUX_HC2_FILE_GET_START, 10, src, dst) < 0 ||
+                hc2_wait_reply(fd, 10, &type, p, &len) < 0 ||
+                type != LMUX_HC2_FILE_STARTED || len < 24)
+                goto out;
+            op = hc2_test_get_u64(p);
+        } else {
+            if (hc2_file_start_idempotent(fd, LMUX_HC2_FILE_GET_START_IDEMPOTENT,
+                                          10, "get-identity", token, src, dst) < 0 ||
+                hc2_wait_file_state(fd, 10, 5000, &state, &op) < 0)
+                goto out;
+        }
+        if (scenario == 1) {
+            if (state != LMUX_HC2_FILE_RUNNING || access(dst, F_OK) == 0)
+                goto out;
+            close(fd); fd = -1;
+            if (production) {
+                /* Root coordinator completes GET with no owner attachment,
+                 * retaining a different-identity peer in the freed slot. */
+                uint8_t detached[65] = {'D'};
+                memcpy(detached + 1, credential, sizeof(credential));
+                hc2_test_put_u64(detached + 57, op);
+                struct pollfd poller = {commands, POLLIN, 0};
+                char reply;
+                if (write_all(commands, detached, sizeof(detached)) < 0 ||
+                    poll(&poller, 1, 20000) != 1 ||
+                    read(commands, &reply, 1) != 1 || reply != 'd')
+                    goto out;
+            }
+            /* A fresh connection must authenticate and recover the same op. */
+            fd = hc2_connect_hello(socket_path);
+            if (fd < 0 ||
+                hc2_session_request(fd, LMUX_HC2_SESSION_RESUME, 11, credential) < 0 ||
+                hc2_file_status_token(fd, 12, "get-identity", token) < 0 ||
+                hc2_wait_file_state(fd, 12, 5000, &state, &req) < 0 ||
+                req != op ||
+                state != (production ? LMUX_HC2_FILE_DONE_STATE : LMUX_HC2_FILE_RUNNING) ||
+                (!production && hc2_test_command(commands, fd, 'U', 'u') < 0))
+                goto out;
+            fprintf(stderr, "FILE GET resume op=%llu state=%u STARTs=1 production=%d\n",
+                    (unsigned long long)op, state, production);
+        }
+        if (scenario == 5) {
+            snprintf(scratch, sizeof(scratch), "%s/moved", dir);
+            if (rename(dst, scratch) < 0 || make_file(dst, 19) < 0 ||
+                stat(dst, &expected_failure) < 0 ||
+                hc2_test_command(commands, fd, 'U', 'u') < 0)
+                goto out;
+            unlink(scratch);
+        }
+        long long deadline = now_ms() + 15000;
+        do {
+            hc2_test_put_u64(p, op);
+            if (hc2_send_frame(fd, LMUX_HC2_FILE_STATUS, 20, p, 8) < 0 ||
+                hc2_wait_reply(fd, 20, &type, p, &len) < 0 ||
+                type != LMUX_HC2_FILE_STATE || len < 96)
+                goto out;
+            state = p[53];
+        } while (state == LMUX_HC2_FILE_RUNNING && now_ms() < deadline);
+        if (state != (failure ? LMUX_HC2_FILE_FAILED : LMUX_HC2_FILE_DONE_STATE))
+            goto out;
+        if (scenario == 6) {
+            if (access(dst, F_OK) == 0 || stat(scratch, &after) < 0 ||
+                after.st_ino != expected_failure.st_ino || after.st_size != 23)
+                goto out;
+            unlink(scratch);
+            continue;
+        }
+        if (stat(dst, &after) < 0) goto out;
+        if (failure) {
+            if (lmux_get_le32(p + 48) !=
+                    (scenario == 4 ? LMUX_HC2_E_PROTOCOL : LMUX_HC2_E_IO) ||
+                expected_failure.st_dev != after.st_dev ||
+                expected_failure.st_ino != after.st_ino ||
+                expected_failure.st_uid != after.st_uid ||
+                expected_failure.st_gid != after.st_gid ||
+                expected_failure.st_mode != after.st_mode ||
+                expected_failure.st_size != after.st_size)
+                goto out;
+            if (scenario == 3) {
+                struct pollfd poller = {commands, POLLIN, 0};
+                char hit;
+                if (poll(&poller, 1, 3000) != 1 ||
+                    read(commands, &hit, 1) != 1 || hit != 'w')
+                    goto out;
+            }
+        } else {
+            sha256_hex(p + 64, got_hash);
+            if (strcmp(expected_hash, got_hash) ||
+                after.st_uid != (existing && scenario != 8 ? old_uid : geteuid()) ||
+                after.st_gid != (existing && scenario != 8 ? old_gid : getegid()) ||
+                after.st_size != 128 * 1024 ||
+                (after.st_mode & 07777) != 0600 ||
+                (existing && before.st_ino == after.st_ino))
+                goto out;
+            /* New peer-owned 0600 output must actually be readable by peer. */
+            int readable = !existing || scenario == 8 || geteuid() == old_uid;
+            if (readable && (files_equal(oracle, dst) < 0 ||
+                              sha_file_hex(dst, got_hash) < 0 ||
+                              strcmp(expected_hash, got_hash)))
+                goto out;
+            if (!readable) {
+                int denied = open(dst, O_RDONLY);
+                if (denied >= 0) { close(denied); goto out; }
+                if (errno != EACCES)
+                    goto out;
+            }
+            fprintf(stderr, "FILE GET stat scenario=%d op=%llu uid=%lu gid=%lu mode=%04o "
+                    "size=%lld sha256=%s peer_read=%s production=%d\n",
+                    scenario, (unsigned long long)op, (unsigned long)after.st_uid,
+                    (unsigned long)after.st_gid, after.st_mode & 07777,
+                    (long long)after.st_size, expected_hash,
+                    readable ? "PASS" : "DENIED(EACCES)", production);
+        }
+        if (old_fd >= 0) {
+            struct stat held;
+            uint8_t bytes[18], expected[17];
+            for (size_t n = 0; n < sizeof(expected); n++)
+                expected[n] = (uint8_t)(n * 31u);
+            if (fstat(old_fd, &held) < 0 || held.st_size != before.st_size ||
+                held.st_uid != before.st_uid || held.st_gid != before.st_gid ||
+                read(old_fd, bytes, sizeof(bytes)) != sizeof(expected) ||
+                memcmp(bytes, expected, sizeof(expected)))
+                goto out;
+            close(old_fd); old_fd = -1;
+        }
+        snprintf(scratch, sizeof(scratch), "%s/.get-%d-%d.lmux-structured-%ld",
+                 dir, index, scenario, (long)daemon);
+        if (access(scratch, F_OK) == 0)
+            goto out;
+        if (failure)
+            fprintf(stderr, "FILE GET pre-rename refusal scenario=%d error=%u "
+                    "old_inode/content/owner/mode=preserved temporary=absent\n",
+                    scenario, lmux_get_le32(p + 48));
+    }
+    if (production) {
+        size_t off = 0;
+        snprintf(dst, sizeof(dst), "%s/forged-%d", dir, index);
+        if (hc2_put_string(p, sizeof(p), &off, src) < 0 ||
+            hc2_put_string(p, sizeof(p), &off, dst) < 0)
+            goto out;
+        lmux_put_le32(p + off, 0); lmux_put_le32(p + off + 4, 0);
+        if (hc2_send_frame(fd, LMUX_HC2_FILE_GET_START, 30, p, (uint32_t)off + 8) < 0 ||
+            hc2_expect_error(fd, 30, LMUX_HC2_E_INVALID_ARGUMENT) < 0 ||
+            access(dst, F_OK) == 0)
+            goto out;
+        fprintf(stderr, "FILE GET forged UID/GID request fields rejected; destination absent\n");
+    }
+    if (hc2_test_release(fd) < 0)
+        goto out;
+    rc = 0;
+out:
+    if (rc)
+        fprintf(stderr, "FILE GET client FAIL uid=%lu gid=%lu scenario=%d\n",
+                (unsigned long)geteuid(), (unsigned long)getegid(), scenario);
+    if (old_fd >= 0) close(old_fd);
+    if (fd >= 0) close(fd);
+    return rc;
+}
+
+/* Only root in the disposable guest coordinates real production processes.
+ * The socketpair controls the fixture, not lmuxd; no production test bypass. */
+static int file_get_production_coordinate(int channel, pid_t worker, int *observer,
+                                          const char *socket_path, const char *control,
+                                          const char *dst)
+{
+    uint8_t packet[65];
+    ssize_t n = recv(channel, packet, sizeof(packet), 0);
+    if (n == 1 && (packet[0] == 'H' || packet[0] == 'U')) {
+        if (kill(worker, packet[0] == 'H' ? SIGSTOP : SIGCONT) < 0)
+            return -1;
+        char reply = packet[0] == 'H' ? 'h' : 'u';
+        return write_all(channel, &reply, 1);
+    }
+    if (n != 65 || packet[0] != 'D')
+        return -1;
+    char status[32768];
+    /* Legacy status is an event-loop barrier after the peer's socket EOF.
+     * The next accepted HC2 peer uses the first free connection slot. */
+    if (read_status(control, status, sizeof(status)) < 0)
+        return -1;
+    *observer = hc2_connect_hello(socket_path); /* root, unlike the initiator */
+    if (*observer < 0 || hc2_status_roundtrip(*observer, 901) < 0 ||
+        hc2_peercred_probe(socket_path, -1, *observer, packet + 1, 1001, 1000,
+                           LMUX_HC2_E_UNAUTHORIZED) < 0 ||
+        hc2_peercred_probe(socket_path, -1, *observer, packet + 1, 1000, 1001,
+                           LMUX_HC2_E_UNAUTHORIZED) < 0 ||
+        kill(worker, SIGCONT) < 0)
+        return -1;
+    long long end = now_ms() + 15000;
+    while (now_ms() < end) {
+        if (hc2_status_roundtrip(*observer, 902) < 0)
+            return -1;
+        if (access(dst, F_OK) == 0)
+            break;
+    }
+    if (access(dst, F_OK) < 0)
+        return -1;
+    uint8_t p[8];
+    memcpy(p, packet + 57, 8);
+    if (hc2_send_frame(*observer, LMUX_HC2_FILE_STATUS, 903, p, 8) < 0 ||
+        hc2_expect_error(*observer, 903, LMUX_HC2_E_NOT_FOUND) < 0)
+        return -1;
+    fprintf(stderr, "FILE GET detached completion: root observer holds reused slot; "
+            "UID-only/GID-only resume denied; foreign FILE_STATUS denied\n");
+    return write_all(channel, "d", 1);
+}
+
+static int structured_file_get_identity_test(int privileged, int production)
+{
+    char dir[] = "/tmp/lmux-file-identity-XXXXXX";
+    char carrier[160], control[160], structured[160], console[160], file[160];
+    char pty_arg[360], file_arg[240], src[160], oracle[160], dst[200], out[32768];
+    pid_t sup = -1, host = -1, worker = -1;
+    int commands[2] = {-1, -1}, rc = 1, observer = -1;
+    uid_t owner_uid = geteuid();
+    gid_t owner_gid = getegid();
+    if (!mkdtemp(dir))
+        return 1;
+    snprintf(carrier, sizeof(carrier), "%s/carrier.sock", dir);
+    snprintf(control, sizeof(control), "%s/control.sock", dir);
+    snprintf(structured, sizeof(structured), "%s/control-v2.sock", dir);
+    snprintf(console, sizeof(console), "%s/console.sock", dir);
+    snprintf(file, sizeof(file), "%s/file.sock", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    snprintf(oracle, sizeof(oracle), "%s/oracle", dir);
+    snprintf(pty_arg, sizeof(pty_arg), "console1:%s:/bin/sh", console);
+    snprintf(file_arg, sizeof(file_arg), "files:%s", file);
+    /* Only this private fixture is traversable by the forked test identities. */
+    if (chmod(dir, 0755) < 0 || make_file(src, 128 * 1024) < 0 ||
+        chmod(src, 0600) < 0 || make_file(oracle, 128 * 1024) < 0 ||
+        chmod(oracle, 0644) < 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, commands) < 0)
+        goto out;
+    sup = spawn_supervisor_with_storage(carrier, NULL);
+    if (sup <= 0 || (worker = wait_child_pid(sup, -1, 10000)) <= 0)
+        goto out;
+    if (production)
+        host = spawn_host_structured(carrier, control, structured, pty_arg, file_arg);
+    else {
+        host = spawn_host_operator(carrier, control, structured, pty_arg, file_arg,
+                                   commands[1], commands[0]);
+        close(commands[1]); commands[1] = -1;
+    }
+    if (host <= 0 || wait_ready_layers(control, 1, 15000, out, sizeof(out)) < 0)
+        goto out;
+    char proc_path[80], line[256];
+    snprintf(proc_path, sizeof(proc_path), "/proc/%ld/status", (long)host);
+    FILE *identity = fopen(proc_path, "r");
+    if (!identity) goto out;
+    int identities = 0;
+    while (fgets(line, sizeof(line), identity)) {
+        unsigned long real, effective, saved, fs;
+        if (sscanf(line, "Uid: %lu %lu %lu %lu", &real, &effective, &saved, &fs) == 4 ||
+            sscanf(line, "Gid: %lu %lu %lu %lu", &real, &effective, &saved, &fs) == 4) {
+            unsigned long expected = line[0] == 'U' ? owner_uid : owner_gid;
+            fprintf(stderr, "FILE GET daemon /proc/%ld/status %s", (long)host, line);
+            if (real != expected || effective != expected || saved != expected || fs != expected) {
+                fclose(identity);
+                goto out;
+            }
+            identities++;
+        }
+    }
+    fclose(identity);
+    if (identities != 2) goto out;
+    fprintf(stderr, "FILE GET daemon pid=%ld root=%d production=%d supervisor=%ld worker=%ld\n",
+            (long)host, geteuid() == 0, production, (long)sup, (long)worker);
+    for (int i = production ? 1 : 0; i < (privileged ? 3 : 1); i++) {
+        uid_t peer_uid = production ? (uid_t)(999 + i) : (uid_t)(65535 - i);
+        gid_t peer_gid = production ? (gid_t)(999 + i) : (gid_t)(65535 - i);
+        for (int s = 2; s < (i ? 5 : 6); s++) {
+            snprintf(dst, sizeof(dst), "%s/get-%d-%d", dir, i, s);
+            if (make_file(dst, 17) < 0 || chmod(dst, 0644) < 0)
+                goto out;
+        }
+        if (production) {
+            snprintf(dst, sizeof(dst), "%s/get-%d-8", dir, i);
+            if (make_file(dst, 17) < 0 || chmod(dst, 0644) < 0 ||
+                chown(dst, peer_uid, peer_gid) < 0)
+                goto out;
+        }
+        pid_t child = fork();
+        if (child < 0) goto out;
+        if (!child) {
+            if (production) close(commands[1]);
+            if (observer >= 0) close(observer);
+            if (i && (setgroups(0, NULL) < 0 ||
+                      setresgid(peer_gid, peer_gid, peer_gid) < 0 ||
+                      setresuid(peer_uid, peer_uid, peer_uid) < 0 ||
+                      getuid() != peer_uid || geteuid() != peer_uid ||
+                      getgid() != peer_gid || getegid() != peer_gid))
+                _exit(70);
+            /* Peer can read the oracle, not the root-owned 0600 GET source. */
+            _exit(file_get_identity_client(structured, src, dir, commands[0], i,
+                                           owner_uid, owner_gid, host, production));
+        }
+        int status;
+        if (production) {
+            snprintf(dst, sizeof(dst), "%s/get-%d-1", dir, i);
+            for (;;) {
+                pid_t done = waitpid(child, &status, WNOHANG);
+                if (done == child) break;
+                if (done < 0) goto out;
+                struct pollfd poller = {commands[1], POLLIN, 0};
+                if (poll(&poller, 1, 100) == 1 &&
+                    file_get_production_coordinate(commands[1], worker, &observer,
+                                                    structured, control, dst) < 0) {
+                    kill(child, SIGKILL); waitpid(child, &status, 0);
+                    goto out;
+                }
+            }
+            if (observer >= 0) { close(observer); observer = -1; }
+        } else if (waitpid(child, &status, 0) != child)
+            goto out;
+        if (!WIFEXITED(status) || WEXITSTATUS(status))
+            goto out;
+        for (int s = 0; s < 9; s++) {
+            snprintf(dst, sizeof(dst), "%s/get-%d-%d", dir, i, s);
+            if ((s < 3 || (production && s == 8)) && files_equal(src, dst) < 0)
+                goto out;
+        }
+        fprintf(stderr, "FILE GET PASS daemon uid=%lu peer uid=%lu production=%d: %s\n",
+                (unsigned long)owner_uid,
+                i ? (unsigned long)peer_uid : (unsigned long)owner_uid, production,
+                production ? "new, detached completion/resume, root/user overwrite, read access" :
+                    "new, disconnect/resume, overwrite, fchown failure, bad SHA");
+    }
+    rc = 0;
+out:
+    if (commands[0] >= 0) close(commands[0]);
+    if (commands[1] >= 0) close(commands[1]);
+    if (observer >= 0) close(observer);
+    if (production && worker > 0) kill(worker, SIGCONT);
+    stop_pid(host); stop_pid(sup);
+    for (int i = 0; i < 3; i++)
+        for (int s = 0; s < 9; s++) {
+            snprintf(dst, sizeof(dst), "%s/get-%d-%d", dir, i, s);
+            unlink(dst);
+            snprintf(dst, sizeof(dst), "%s/.get-%d-%d.lmux-structured-%ld", dir, i, s, (long)host);
+            if (path_exists_now(dst)) {
+                fprintf(stderr, "FILE GET leaked temporary output: %s\n", dst);
+                rc = 1;
+                unlink(dst);
+            }
+        }
+    unlink(src); unlink(oracle); unlink(carrier); unlink(control); unlink(structured); unlink(console); unlink(file);
+    rmdir(dir);
+    return rc;
+}
+
 static int structured_session_test(int identity_only)
 {
     char dir[] = "/tmp/lmux-hc2-session-XXXXXX";
@@ -16543,6 +16956,19 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--exec-helper") == 0)
         return exec_helper_main(argc, argv);
     signal(SIGPIPE, SIG_IGN);
+    if (getenv("LMUX_SUP_IT_ONLY_FILE_GET_IDENTITY") ||
+        getenv("LMUX_SUP_IT_ONLY_FILE_GET_PEERCRED")) {
+        int privileged = getenv("LMUX_SUP_IT_ONLY_FILE_GET_PEERCRED") != NULL;
+        if (privileged && geteuid() != 0) {
+            fprintf(stderr, "FILE GET peercred acceptance BLOCKED: requires root "
+                    "setuid/setgid in an isolated privileged environment; no same-UID substitute\n");
+            return 77;
+        }
+        setenv("LMUX_SUP_IT_OUTER", "1", 1);
+        if (privileged && structured_file_get_identity_test(1, 1))
+            return 1;
+        return structured_file_get_identity_test(privileged, 0);
+    }
     if (getenv("LMUX_SUP_IT_ONLY_HC2_OPERATOR")) {
         setenv("LMUX_SUP_IT_OUTER", "1", 1);
         return structured_operator_test();

@@ -1017,6 +1017,40 @@ failure, the active operation is reported with `FILE_ERROR`, temporary local
 GET files are cleaned up best-effort, and `lmuxd` remains usable. Every terminal
 path records state before clearing the active engine state.
 
+For a new local GET destination, UID/GID come from the initiating HC2 socket's
+Linux `SO_PEERCRED`, never from request arguments. The daemon-owned operation
+retains this identity across disconnect/resume. For an existing regular
+destination, atomic replacement preserves its UID/GID instead (including a
+different owner's file); remote mode bits remain limited to `0777`. GET rejects
+symlink/non-regular destinations and fails if the destination's existence,
+inode or ownership changed during transfer. After size/SHA256 verification,
+the temporary inode receives ownership (`fchown`), then mode
+(`fchmod`), then `fsync`, before `rename`. Any of these failures prevents
+publication and cleans up the temporary file. No parent-directory fsync is
+performed: this is not a promise of rename durability across power loss.
+
+This remains a trusted-local, daemon-authority path API, not per-peer filesystem
+authorization. A root daemon can access arbitrary host paths for trusted local
+clients. Parent path resolution and the final check/rename assume trusted
+directory writers; the check does not eliminate adversarial path races. No new
+UID/GID request parameters or filesystem sandbox are introduced. Legacy
+`lmux get` writes through its own CLI process, not this daemon-owned GET engine;
+FILE PUT and the target FILE protocol are unchanged.
+
+`make test-file-get-identity` exercises GET publication, disconnect/resume,
+overwrite, ownership/SHA failure cleanup, changed destinations, temporary-path
+collision and symlink rejection with the test-only host driver. The separate
+strict selector `make test-file-get-peercred` additionally forks real HC2 peers
+with UID/GID 1000 and 1001 against the production root-owned `lmuxd`, followed by
+fault-driver checks with peers 65534 and 65533. Run it only in an isolated
+privileged Linux runner. Missing root privilege is `BLOCKED` (exit 77), never a
+same-UID substitute. The production checks include detached completion before
+authenticated resume, a root observer occupying the released HC2 slot, UID-only
+and GID-only resume denials, root-owned and peer-owned destination replacement,
+actual peer reads (or `EACCES` for root-owned `0600` output), and rejection of
+forged UID/GID request fields. Fault-driver hooks are private to the harness;
+none are compiled into the production daemon.
+
 Structured-client disconnect does not abort an active FILE operation; it keeps
 running under `lmuxd`. Authenticated resume allows status/token lookup, terminal
 state recovery and authorized cancellation; async progress/DONE/ERROR go only to

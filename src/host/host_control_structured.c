@@ -522,8 +522,9 @@ static void hc2_file_clear(struct v2_app *a, struct v2_host *h, int close_stream
     uint64_t stream = h->structured_file_stream;
     if (h->structured_file_fd >= 0)
         v2_host_close_fd(&h->structured_file_fd);
-    if (h->structured_file_tmp_path[0])
+    if (h->structured_file_tmp_created && h->structured_file_tmp_path[0])
         unlink(h->structured_file_tmp_path);
+    h->structured_file_tmp_created = 0;
     if (close_stream && stream)
         (void)v2_runtime_close_stream(a, stream);
     for (i = 0; i < V2_MAX_SERVICES; i++) {
@@ -2470,13 +2471,23 @@ static int hc2_file_prepare_get(struct v2_app *a, struct v2_host *h,
                                 const char *request_token)
 {
     struct v2_host_service *s;
+    struct v2_hc2_client *c = hc2_client(h, h->hc2_dispatch);
+    struct v2_host_structured_file_operation *op;
     struct stat st;
+    int destination_exists;
     size_t path_len;
+    if (!c) {
+        errno = EACCES;
+        return -1;
+    }
     if (!hc2_abs_path_ok(target) || !hc2_abs_path_ok(local)) {
         errno = EINVAL;
         return -1;
     }
-    if (lstat(local, &st) == 0 && !S_ISREG(st.st_mode)) {
+    destination_exists = lstat(local, &st) == 0;
+    if (!destination_exists && errno != ENOENT)
+        return -1;
+    if (destination_exists && !S_ISREG(st.st_mode)) {
         errno = EINVAL;
         return -1;
     }
@@ -2510,6 +2521,16 @@ static int hc2_file_prepare_get(struct v2_app *a, struct v2_host *h,
     sha256_init(&h->structured_file_sha);
     if (hc2_file_begin_operation(a, h, request_namespace, request_token) < 0)
         return -1;
+    op = hc2_file_active_operation(h);
+    op->initiating_uid = (uid_t)c->peer_uid;
+    op->initiating_gid = (gid_t)c->peer_gid;
+    op->destination_exists = destination_exists;
+    if (destination_exists)
+        op->destination_stat = st;
+    /* Replacement preserves the old destination's ownership, not the
+     * daemon's or a different caller's. New files belong to the initiator. */
+    op->result_uid = destination_exists ? st.st_uid : op->initiating_uid;
+    op->result_gid = destination_exists ? st.st_gid : op->initiating_gid;
     return 0;
 }
 
@@ -2874,6 +2895,7 @@ static void hc2_file_step_get(struct v2_app *a, struct v2_host *h)
                 hc2_file_fail(a, h, LMUX_HC2_E_IO, strerror(errno));
                 return;
             }
+            h->structured_file_tmp_created = 1;
             h->structured_file_phase = HC2_FILE_GET_RECV;
             hc2_file_consume_lxf(h);
             continue;
@@ -2891,6 +2913,9 @@ static void hc2_file_step_get(struct v2_app *a, struct v2_host *h)
         }
         if (type == LXF_T_DONE) {
             uint8_t digest[32];
+            struct stat st;
+            struct v2_host_structured_file_operation *op =
+                hc2_file_active_operation(h);
             if (len < 40) {
                 hc2_file_fail(a, h, LMUX_HC2_E_PROTOCOL, "short GET done");
                 return;
@@ -2903,8 +2928,33 @@ static void hc2_file_step_get(struct v2_app *a, struct v2_host *h)
                 return;
             }
             memcpy(h->structured_file_digest, digest, 32);
-            (void)fchmod(h->structured_file_fd, h->structured_file_mode);
-            (void)fsync(h->structured_file_fd);
+            /* chown can clear mode bits: verify first, then ownership, mode,
+             * inode fsync, and only then publish. */
+            if (!op) {
+                hc2_file_fail(a, h, LMUX_HC2_E_IO, "GET ownership state unavailable");
+                return;
+            }
+            if (fchown(h->structured_file_fd, op->result_uid, op->result_gid) < 0 ||
+                fchmod(h->structured_file_fd, h->structured_file_mode) < 0 ||
+                fsync(h->structured_file_fd) < 0) {
+                hc2_file_fail(a, h, LMUX_HC2_E_IO, strerror(errno));
+                return;
+            }
+            /* Do not silently adopt a destination created/replaced/chowned
+             * during the transfer. Like the existing path-based API, this
+             * assumes trusted directory writers (not a filesystem sandbox). */
+            if (lstat(h->structured_file_local_path, &st) == 0) {
+                if (!op->destination_exists || !S_ISREG(st.st_mode) ||
+                    st.st_dev != op->destination_stat.st_dev ||
+                    st.st_ino != op->destination_stat.st_ino ||
+                    st.st_uid != op->result_uid || st.st_gid != op->result_gid) {
+                    hc2_file_fail(a, h, LMUX_HC2_E_IO, "GET destination changed");
+                    return;
+                }
+            } else if (errno != ENOENT || op->destination_exists) {
+                hc2_file_fail(a, h, LMUX_HC2_E_IO, "GET destination changed");
+                return;
+            }
             v2_host_close_fd(&h->structured_file_fd);
             if (rename(h->structured_file_tmp_path, h->structured_file_local_path) < 0) {
                 hc2_file_fail(a, h, LMUX_HC2_E_IO, strerror(errno));

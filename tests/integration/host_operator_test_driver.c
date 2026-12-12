@@ -21,6 +21,20 @@ static uint64_t saved_control_stream;
 static uint8_t saved_reply[512];
 static size_t saved_reply_len;
 static struct v2_host *host;
+static int file_read_gate, fail_chown, corrupt_file_sha;
+static void note(char c);
+
+int __real_fchown(int, uid_t, gid_t);
+int __wrap_fchown(int fd, uid_t uid, gid_t gid)
+{
+    if (fail_chown) {
+        fail_chown = 0;
+        note('w'); /* Prove the injected ownership syscall failure was hit. */
+        errno = EPERM;
+        return -1;
+    }
+    return __real_fchown(fd, uid, gid);
+}
 
 static void note(char c)
 {
@@ -32,6 +46,14 @@ size_t __real_v2_runtime_stream_write(struct v2_app *, uint64_t, const uint8_t *
 size_t __real_v2_runtime_stream_read(struct v2_app *, uint64_t, uint8_t *, size_t);
 size_t __wrap_v2_runtime_stream_read(struct v2_app *a, uint64_t id, uint8_t *p, size_t n)
 {
+    if (host && id == host->structured_file_stream) {
+        if (file_read_gate)
+            return 0;
+        if (corrupt_file_sha) {
+            host->structured_file_sha.h[0] ^= 1;
+            corrupt_file_sha = 0;
+        }
+    }
     if (host && reply_gate && id == host->exec_control_stream &&
         host->exec_structured && host->structured_control_op.kind == V2_HC2_CTL_START)
         return 0;
@@ -132,7 +154,10 @@ static void operator_test_tick(struct v2_app *a, struct v2_host *h,
                     memset(&h->operator.pins[i], 0, sizeof(h->operator.pins[i]));
             note('x');
             break;
-        case 'U': control_gate = stdin_gate = reply_gate = 0; note('u'); break;
+        case 'U': control_gate = stdin_gate = reply_gate = file_read_gate = 0; note('u'); break;
+        case 'H': file_read_gate = 1; note('h'); break;
+        case 'O': fail_chown = 1; note('o'); break;
+        case 'B': corrupt_file_sha = 1; note('b'); break;
         case 'R': reply_gate = 1; note('r'); break;
         case 'T': pause_status = settle_pending = 1; break;
         case 'V': pause_status = 0; note('v'); break;

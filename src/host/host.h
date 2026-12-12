@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/stat.h>
 
 struct v2_app;
 
@@ -207,6 +208,13 @@ struct v2_hc2_session {
 
 struct v2_host_structured_file_operation {
     int used;
+    /* GET identity/snapshot outlive the initiating socket and its slot. */
+    uid_t initiating_uid;
+    gid_t initiating_gid;
+    uid_t result_uid;
+    gid_t result_gid;
+    int destination_exists;
+    struct stat destination_stat;
     struct v2_hc2_key origin;
     uint64_t owner_session; /* zero means legacy connection ownership */
     struct v2_hc2_authority authority; /* admission audit, not transfer lifetime */
@@ -366,6 +374,7 @@ struct v2_host {
     int structured_file_kind;
     int structured_file_phase;
     int structured_file_fd;
+    int structured_file_tmp_created;
     uint64_t structured_file_expected;
     uint64_t structured_file_count;
     uint64_t structured_file_last_progress;

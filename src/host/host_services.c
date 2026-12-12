@@ -343,7 +343,7 @@ void v2_host_cleanup(struct v2_host *h)
     for (i = 0; i < V2_HOST_HC2_CLIENTS; i++)
         v2_host_close_fd(&h->hc2_clients[i].fd);
     v2_host_close_fd(&h->structured_file_fd);
-    if (h->structured_file_tmp_path[0])
+    if (h->structured_file_tmp_created && h->structured_file_tmp_path[0])
         unlink(h->structured_file_tmp_path);
     v2_host_close_fd(&h->structured_listen_fd);
     if (h->structured_path && h->structured_created_path)

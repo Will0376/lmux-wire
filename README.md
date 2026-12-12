@@ -357,10 +357,15 @@ does not perform target PATH lookup or interpret shell syntax. Use
 `lmux stream` is not a PTY and does not provide terminal modes, prompts, window
 size, FILE hashes, atomic replacement, resume offsets, or background job
 handles. For interactive shells use `lmux term`; for verified file replacement
-use `lmux put` / `lmux get`. The command currently uses the single structured
-control client slot at `/run/lmux/control-v2.sock`, so another structured client
-such as `lmux-mcp` may make it fail with a clear BUSY/error instead of stealing
-ownership.
+use `lmux put` / `lmux get`. HC2 at `/run/lmux/control-v2.sock` supports eight
+simultaneous connections and sixteen logical sessions, including multiple
+independent MCP processes coordinated by the daemon-owned operator arbiter.
+`lmux stream` uses `FOREGROUND_START=90` with connection-scoped foreground
+authority; it does not acquire the MCP operator lease. Foreground START obeys
+the shared critical/recovery admission gate. All clients still share global
+EXEC, control and LMUX capacities; these connection/session limits do not
+promise that many simultaneous executions. See [host control](docs/host-control.md)
+and [recovery retirement](docs/recovery-retirement.md).
 
 The reference `examples/start-target.sh` starts the target supervisor in OUTER/1
 mode with optional named raw or dispatcher standby endpoints. The root
