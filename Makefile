@@ -37,7 +37,7 @@ LMUX2_SRC := $(TRANSPORT_DIR)/lmux2_protocol.c $(TRANSPORT_DIR)/lmux2_core.c $(T
 CARRIER_SRC := $(CARRIER_DIR)/carrier.c $(CARRIER_DIR)/carrier_tty.c $(CARRIER_DIR)/carrier_fd.c $(CARRIER_DIR)/carrier_unix.c $(CARRIER_DIR)/carrier_dispatch.c $(CARRIER_DIR)/dispatch_ipc.c $(CARRIER_DIR)/carrier_manager.c $(CARRIER_DIR)/lmc1.c $(CARRIER_DIR)/dirty.c
 DISPATCHER_SRC := $(RUNTIME_DIR)/lmux_uart_dispatch.c $(CARRIER_DIR)/dispatcher.c $(CARRIER_DIR)/dispatch_ipc.c $(CARRIER_DIR)/dirty.c $(TRANSPORT_DIR)/protocol.c $(LINK_DIR)/link_protocol.c
 SERVICES_SRC := $(SERVICES_DIR)/services.c $(SERVICES_DIR)/service_pty.c $(SERVICES_DIR)/service_unix.c $(SERVICES_DIR)/service_file.c $(SERVICES_DIR)/service_exec.c
-HOST_SUBSYS_SRC := $(HOST_SUBSYS_DIR)/host_services.c $(HOST_SUBSYS_DIR)/host_endpoints.c $(HOST_SUBSYS_DIR)/host_control.c $(HOST_SUBSYS_DIR)/host_control_structured.c $(HOST_SUBSYS_DIR)/host_link.c
+HOST_SUBSYS_SRC := $(HOST_SUBSYS_DIR)/host_services.c $(HOST_SUBSYS_DIR)/host_endpoints.c $(HOST_SUBSYS_DIR)/host_control.c $(HOST_SUBSYS_DIR)/host_control_structured.c $(HOST_SUBSYS_DIR)/host_operator.c $(HOST_SUBSYS_DIR)/host_admin.c $(HOST_SUBSYS_DIR)/host_link.c
 ZEROMUX_SRC := $(ZEROMUX_DIR)/zeromux.c $(ZEROMUX_DIR)/session.c $(ZEROMUX_DIR)/probe.c $(ZEROMUX_DIR)/sender.c $(ZEROMUX_DIR)/sender_uudecode.c $(ZEROMUX_DIR)/install.c
 SUPERVISOR_SRC := $(SUPERVISOR_DIR)/supervisor.c $(SUPERVISOR_DIR)/supervisor_worker.c $(SUPERVISOR_DIR)/supervisor_proxy.c $(SUPERVISOR_DIR)/supervisor_link.c $(SUPERVISOR_DIR)/supervisor_storage.c
 LINK_SRC := $(LINK_DIR)/link_protocol.c $(LINK_DIR)/link_endpoint.c $(LINK_DIR)/boot_protocol.c
@@ -69,17 +69,18 @@ GO_SRC := go.mod $(shell find cmd internal -name '*.go' 2>/dev/null)
 VERSION_INPUTS := VERSION Makefile $(LMUX) $(LMUXD) $(DISPATCHER_SRC) $(TRANSPORT_HDRS) $(CARRIER_HDRS) $(SERVICES_HDRS) $(HOST_SUBSYS_HDRS) $(ZEROMUX_HDRS) $(SUPERVISOR_HDRS) $(LINK_HDRS) $(LXF_SRC) $(LXF_HDR) $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(ZEROMUX_SRC) $(SUPERVISOR_SRC) $(LINK_SRC) $(LMUX2_RUNTIME_SRC) $(RUNTIME_HDRS) $(TEST_PROTOCOL) $(TEST_LMUX2) $(TEST_CARRIER) $(TEST_DIRTY) $(TEST_DISPATCHER) $(TEST_SUPERVISOR) $(TEST_LINK) $(TEST_ZEROMUX) $(TEST_LMUX2_INTEGRATION) $(TEST_LMUX2_PTY_INTEGRATION) $(TEST_LMUX2_FILE_INTEGRATION) $(TEST_SUPERVISOR_INTEGRATION) $(TEST_DIRTY_INTEGRATION) $(TEST_DISPATCHER_INTEGRATION) $(TEST_LMUX_CLIENT)
 
 UNIT_TEST_BINS := $(HOST_DIR)/test_protocol $(HOST_DIR)/test_lmux2 $(HOST_DIR)/test_carrier $(HOST_DIR)/test_dirty $(HOST_DIR)/test_dispatcher $(HOST_DIR)/test_supervisor $(HOST_DIR)/test_link $(HOST_DIR)/test_zeromux $(HOST_DIR)/test_lmux_client
+UNIT_TEST_BINS += $(HOST_DIR)/test_host_scheduler
 PROCESS_TEST_BINS := $(HOST_DIR)/test_lmux2_integration $(HOST_DIR)/test_lmux2_pty_integration $(HOST_DIR)/test_lmux2_file_integration $(HOST_DIR)/test_supervisor_integration $(HOST_DIR)/test_dirty_integration $(HOST_DIR)/test_dispatcher_integration
 CARRIER_PROCESS_DEPS := $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/test_supervisor_integration $(HOST_DIR)/test_dirty_integration
 
 SOAK_RUNS ?= 1
 CARRIER_SOAK_RUNS ?= 5
 
-.PHONY: all host target strip-target clean selftest new-build bump-version go-test test-unit test-dirty test-dispatcher test-carrier test-carrier-switch test-structured-dirty test-carrier-soak test-usb-regression test-lifecycle test-services test-soak verify-release
+.PHONY: all host target strip-target clean selftest new-build bump-version go-test test-unit test-dirty test-dispatcher test-carrier test-carrier-switch test-structured-dirty test-carrier-soak test-usb-regression test-lifecycle test-services test-hc2-peercred test-soak verify-release
 
 all: host target
 
-host: $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/lmux-uart-dispatch $(HOST_DIR)/lmux-mcp $(HOST_DIR)/test_protocol $(HOST_DIR)/test_lmux2 $(HOST_DIR)/test_carrier $(HOST_DIR)/test_dirty $(HOST_DIR)/test_dispatcher $(HOST_DIR)/test_supervisor $(HOST_DIR)/test_link $(HOST_DIR)/test_zeromux $(HOST_DIR)/test_lmux2_integration $(HOST_DIR)/test_lmux2_pty_integration $(HOST_DIR)/test_lmux2_file_integration $(HOST_DIR)/test_supervisor_integration $(HOST_DIR)/test_dirty_integration $(HOST_DIR)/test_dispatcher_integration $(HOST_DIR)/test_lmux_client
+host: $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/lmux-uart-dispatch $(HOST_DIR)/lmux-mcp $(HOST_DIR)/lmuxd-operator-test $(UNIT_TEST_BINS) $(PROCESS_TEST_BINS)
 
 target: $(TARGET_DIR)/lmuxd $(TARGET_DIR)/lmux $(TARGET_DIR)/lmux-uart-dispatch $(TARGET_DIR)/test_lmux2
 
@@ -93,6 +94,7 @@ test-unit: $(UNIT_TEST_BINS) go-test
 	$(HOST_DIR)/test_link
 	$(HOST_DIR)/test_zeromux
 	$(HOST_DIR)/test_lmux_client
+	$(HOST_DIR)/test_host_scheduler
 
 test-dirty: $(HOST_DIR)/test_dirty $(HOST_DIR)/test_dirty_integration
 	$(HOST_DIR)/test_dirty
@@ -157,8 +159,36 @@ test-services: $(HOST_DIR)/lmuxd $(HOST_DIR)/lmux $(HOST_DIR)/lmux-mcp $(PROCESS
 	env LMUX_SUP_IT_ONLY_RPC_UNIX=1 $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_PRIVATE_EXEC=1 $(HOST_DIR)/test_supervisor_integration
 	env LMUX_SUP_IT_ONLY_STRUCTURED_CONTROL=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_TRANSPORT=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_MULTI=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_SESSIONS=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_RECOVERY=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_FAIRNESS=1 $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_OPERATOR=1 $(HOST_DIR)/test_supervisor_integration
 	GOCACHE=$(GO_CACHE) $(GO) test ./internal/debug ./internal/gdbmi ./internal/hc2 ./internal/mcpapp
 	LMUX_MCP_IT=1 GOCACHE=$(GO_CACHE) $(GO) test ./cmd/lmux-mcp
+
+$(HOST_DIR)/test_host_scheduler: $(UNIT_TEST_DIR)/test_host_scheduler.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC) $(LMUX2_RUNTIME_SRC) $(HOST_SUBSYS_HDRS) $(GEN_VERSION) | $(HOST_DIR)
+	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -o $@ $(UNIT_TEST_DIR)/test_host_scheduler.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
+
+$(HOST_DIR)/lmuxd-operator-test: $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC) $(LMUX2_RUNTIME_SRC) $(HOST_SUBSYS_HDRS) $(GEN_VERSION) | $(HOST_DIR)
+	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -Wl,--wrap=v2_runtime_stream_write,--wrap=v2_runtime_stream_read -o $@ $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
+
+test-services: $(HOST_DIR)/lmuxd-operator-test
+
+# Strict acceptance: never converts missing setuid/setgid privilege into PASS.
+# Build as the normal user; run the binary in an isolated privileged environment.
+test-hc2-peercred: $(HOST_DIR)/lmuxd $(HOST_DIR)/test_supervisor_integration
+	env LMUX_SUP_IT_ONLY_HC2_PEERCRED=1 $(HOST_DIR)/test_supervisor_integration
+
+.PHONY: test-mcp-admin test-mcp-admin-auth
+test-mcp-admin: host
+	LMUX_MCP_IT=1 GOCACHE=$(GO_CACHE) $(GO) test ./cmd/lmux-mcp -run '^TestAdminProcess' -count=1 -v
+
+# Run this strict target as root in an isolated Linux runner, never production.
+test-mcp-admin-auth: host
+	GOCACHE=$(GO_CACHE) $(GO) test -c -o $(HOST_DIR)/mcp-admin-test ./cmd/lmux-mcp
+	env LMUX_ADMIN_STRICT=1 $(HOST_DIR)/mcp-admin-test -test.run '^TestAdminStrictAuthorization$$' -test.v
 
 test-soak: test-carrier-soak $(CARRIER_PROCESS_DEPS)
 	@test "$(SOAK_RUNS)" -ge 1 2>/dev/null || { echo "SOAK_RUNS must be a positive integer" >&2; exit 2; }

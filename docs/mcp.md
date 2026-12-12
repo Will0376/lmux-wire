@@ -5,6 +5,12 @@ current frontend is a standalone host process. It does not add target wire
 changes, a public `lmux exec` command, or a target-side runtime. The frozen
 1.0 tool surface is documented in `lmux-mcp.md` and `release-1.0.md`.
 
+**M3.2 update:** the single-process directory/cleanup examples below are historical.
+The configured runtime is now a current-UID shared base, with private
+`instances/<random-id>/` roots and instance-local `current`, sessions, journals
+and debug endpoints. Use [the current runtime contract](mcp-runtime.md) and
+[operating guide](lmux-mcp.md); legacy state is preserved, never auto-imported.
+
 ## Goals
 
 The MCP frontend should make the existing LMUX host stack convenient for

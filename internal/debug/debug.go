@@ -2,6 +2,7 @@ package debug
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"lmux/internal/gdbmi"
 	"lmux/internal/hc2"
@@ -61,14 +64,20 @@ type Manager struct {
 	hc      HC2
 	journal JournalFunc
 
-	mu       sync.Mutex
-	next     uint64
-	sessions map[string]*Session
-	byRef    map[uint64]*Session
+	mu          sync.Mutex
+	next        uint64
+	sessions    map[string]*Session
+	byRef       map[uint64]*Session
+	localClosed bool
 }
 
 type Session struct {
-	mgr *Manager
+	mgr                 *Manager
+	authority           CriticalAuthority
+	resourceToken       [16]byte
+	cleanupRequested    bool
+	remoteResolved      bool
+	resourceObservation hc2.DebugResource
 
 	Token       string
 	Label       string
@@ -122,6 +131,8 @@ type Session struct {
 	readyGen    uint64
 	cleaned     bool
 	tombstoneAt time.Time
+	socketInfo  os.FileInfo
+	socketInode *os.File
 	cleanupMu   sync.Mutex
 	mu          sync.Mutex
 }
@@ -302,6 +313,45 @@ func (m *Manager) StopAll(ctx context.Context) {
 	}
 }
 
+// CloseLocal is process shutdown, NOT an owner-requested target stop/detach.
+// Mark cleaned before closing GDB so asynchronous failure paths cannot signal,
+// release or detach the target as a side effect of losing the local bridge.
+func (m *Manager) CloseLocal() {
+	m.mu.Lock()
+	m.localClosed = true
+	sessions := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.cleanupMu.Lock()
+		s.mu.Lock()
+		s.cleaned = true
+		s.tombstoneAt = time.Now()
+		s.mu.Unlock()
+		closeOnce(s.done)
+		s.mu.Lock()
+		cancel, ln, conn, gdb := s.connectCancel, s.ln, s.conn, s.gdb
+		s.connectCancel = nil
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if gdb != nil {
+			_ = gdb.Close()
+		}
+		s.removeOwnedSocket()
+		s.cleanupMu.Unlock()
+	}
+}
+
 func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error) {
 	if m.cfg.TargetGDBServer == "" {
 		return nil, errors.New("NOT_CONFIGURED: --target-gdbserver is required")
@@ -336,10 +386,30 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 	default:
 		return nil, errors.New("INVALID_ARGUMENT: mode must be attach or launch")
 	}
+	var authority CriticalAuthority
+	var resourceToken [16]byte
+	if binder, ok := m.hcClient().(CriticalBinder); ok {
+		if _, err := rand.Read(resourceToken[:]); err != nil {
+			return nil, err
+		}
+		var err error
+		authority, err = binder.BindDebug(ctx, resourceToken)
+		if err != nil {
+			return nil, err
+		}
+	}
 	m.mu.Lock()
+	if m.localClosed {
+		m.mu.Unlock()
+		return nil, errors.New("debug local runtime closed")
+	}
 	if m.activeCountLocked() >= m.cfg.MaxSessions || m.activeCountLocked()+m.commandActive() >= m.cfg.TargetExecCap {
 		m.mu.Unlock()
 		return nil, errors.New("RESOURCE_LIMIT")
+	}
+	if len(m.sessions) >= 16+TargetExecCapacity {
+		m.mu.Unlock()
+		return nil, errors.New("RESOURCE_LIMIT: retained debug diagnostics/quarantine capacity")
 	}
 	m.next++
 	token := fmt.Sprintf("d-%d-%s", m.next, randHex(m.next))
@@ -350,6 +420,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 		return nil, err
 	}
 	s := &Session{mgr: m, Token: token, Label: req.Label, Mode: req.Mode, RemoteDebug: remoteDebug, Symbols: req.Symbols, PID: req.PID, Program: req.Program, Args: append([]string(nil), req.Args...), State: "STARTING", socketPath: filepath.Join(socketDir, token+".sock"), toGDB: make(chan []byte, MaxRSPQueueChunks), connReady: make(chan struct{}), done: make(chan struct{}), execDone: make(chan struct{}), wait: make(chan struct{}), rspData: make(chan struct{}, 1), rspSpace: make(chan struct{}, 1), stdinReady: make(chan struct{}, 1)}
+	s.authority, s.resourceToken = authority, resourceToken
 	m.sessions[token] = s
 	m.mu.Unlock()
 	if m.journal != nil {
@@ -357,15 +428,19 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 	}
 	if err := s.start(ctx); err != nil {
 		s.fail("ERROR", err)
-		s.cleanup(context.Background(), true, true)
-		return nil, err
+		if s.authority == nil {
+			s.cleanup(context.Background(), true, true)
+		}
+		return nil, fmt.Errorf("%w (debug_token=%s; inspect debug_list/status; do not replay ambiguous START)", err, s.Token)
 	}
 	return s, nil
 }
 
 func (s *Session) start(ctx context.Context) error {
 	s.ensureRSPChannels()
-	_ = os.Remove(s.socketPath)
+	if len(s.socketPath) >= 108 {
+		return errors.New("private GDB Unix socket path too long")
+	}
 	ln, err := net.Listen("unix", s.socketPath)
 	if err != nil {
 		return err
@@ -373,15 +448,40 @@ func (s *Session) start(ctx context.Context) error {
 	if uln, ok := ln.(*net.UnixListener); ok {
 		uln.SetUnlinkOnClose(false)
 	}
-	if err := os.Chmod(s.socketPath, 0600); err != nil {
-		ln.Close()
-		_ = os.Remove(s.socketPath)
+	// Pin the filesystem inode, not just its number. Closing the listener
+	// before cleanup otherwise allows an unlinked inode to be reused by an
+	// unrelated replacement, for which os.SameFile would return true.
+	fd, err := unix.Open(s.socketPath, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = ln.Close()
 		return err
 	}
+	inode := os.NewFile(uintptr(fd), s.socketPath)
+	info, err := inode.Stat()
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		_ = inode.Close()
+		_ = ln.Close()
+		return fmt.Errorf("private GDB socket inode unavailable: %v", err)
+	}
+	s.mu.Lock()
+	s.socketInfo = info
+	s.socketInode = inode
 	s.ln = ln
+	alreadyClosed := s.cleaned
+	s.mu.Unlock()
+	if alreadyClosed {
+		_ = ln.Close()
+		s.removeOwnedSocket()
+		return errors.New("debug local runtime closed")
+	}
+	if err := os.Chmod(s.socketPath, 0600); err != nil {
+		ln.Close()
+		s.removeOwnedSocket()
+		return err
+	}
 	if err := s.validateRSPSocketPath("RSP_SOCKET_LISTEN"); err != nil {
 		ln.Close()
-		_ = os.Remove(s.socketPath)
+		s.removeOwnedSocket()
 		return err
 	}
 	argv := []string{s.mgr.cfg.TargetGDBServer}
@@ -400,7 +500,7 @@ func (s *Session) start(ctx context.Context) error {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	fr, err := s.mgr.hcClient().Request(cctx, hc2.TypeExecStart, p)
+	fr, err := s.execRequest(cctx, hc2.TypeExecStart, p)
 	if err != nil {
 		var hc2Err *hc2.Error
 		if errors.As(err, &hc2Err) && hc2Err.Code == hc2.ErrNotFound {
@@ -419,6 +519,20 @@ func (s *Session) start(ctx context.Context) error {
 	s.mgr.mu.Lock()
 	s.mgr.byRef[st.Ref] = s
 	s.mgr.mu.Unlock()
+	if s.authority != nil {
+		resource, err := s.authority.Check(ctx, false)
+		if err != nil {
+			return err
+		}
+		if resource.State == hc2.DebugResolved {
+			s.mu.Lock()
+			s.remoteResolved = true
+			s.State = "EXITED"
+			s.mu.Unlock()
+			s.closeLocal()
+			return errors.New("debug START already terminal; no GDB restart")
+		}
+	}
 	go s.acceptLoop()
 	go s.writeTargetStdin()
 	go s.writeToGDB()
@@ -430,8 +544,15 @@ func (s *Session) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("GDB_NOT_FOUND: %w", err)
 	}
+	s.mu.Lock()
 	s.gdb = gdb
 	s.GDBPID = gdb.PID()
+	cleaned := s.cleaned
+	s.mu.Unlock()
+	if cleaned {
+		_ = gdb.Close()
+		return errors.New("debug local resources closed during startup")
+	}
 	go s.gdbEvents()
 	if _, err := gdb.Command(ctx, "-file-exec-and-symbols "+miQuote(s.Symbols)); err != nil {
 		return s.startFailure("GDB_SYMBOLS_FAILED", err)
@@ -459,6 +580,11 @@ func (s *Session) start(ctx context.Context) error {
 	}
 	connectCtx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	if s.cleaned {
+		s.mu.Unlock()
+		cancel()
+		return errors.New("debug local runtime closed")
+	}
 	s.connectCancel = cancel
 	s.mu.Unlock()
 	go s.runTargetSelect(connectCtx)
@@ -481,7 +607,14 @@ func (s *Session) runTargetSelect(ctx context.Context) {
 			s.fail("ERROR", s.targetSelectFailure(ctx.Err(), beforeTargetSelect))
 			return
 		}
-		s.fail("ERROR", s.targetSelectFailure(err, beforeTargetSelect))
+		state := "ERROR"
+		// Command failure and the MI event-reader EOF race on host exit.
+		// Both must describe the same lost local GDB, not whichever goroutine
+		// happened to publish a terminal state first.
+		if s.gdb.Err() != nil {
+			state = "LOST"
+		}
+		s.fail(state, s.targetSelectFailure(err, beforeTargetSelect))
 		return
 	}
 	if err := s.currentFailure(); err != nil {
@@ -752,6 +885,15 @@ func (s *Session) Status() map[string]any {
 		s.acceptAttempted, s.acceptSucceeded, acceptedAt, s.acceptError)
 	return map[string]any{
 		"debug_token":                     s.Token,
+		"operator_generation":             fmt.Sprintf("%d", s.AuthorityGeneration()),
+		"critical_resource_token":         fmt.Sprintf("%x", s.resourceToken),
+		"critical_resource_state":         s.resourceObservation.State,
+		"critical_reason":                 s.resourceObservation.Reason,
+		"critical_ref":                    fmt.Sprintf("%d", s.resourceObservation.Ref),
+		"critical_exec_id":                fmt.Sprintf("%d", s.resourceObservation.ExecID),
+		"critical_incarnation":            fmt.Sprintf("%d", s.resourceObservation.Incarnation),
+		"quarantined":                     s.State == "QUARANTINED",
+		"remote_resolved":                 s.remoteResolved,
 		"label":                           s.Label,
 		"mode":                            s.Mode,
 		"remote_debug":                    s.RemoteDebug,
@@ -1022,7 +1164,7 @@ func (s *Session) Breakpoint(ctx context.Context, loc string, temporary bool, co
 	if condition != "" {
 		cmd += "-c " + miQuote(condition) + " "
 	}
-	rec, err := s.gdb.Command(ctx, cmd+miQuote(loc))
+	rec, err := s.miCommand(ctx, cmd+miQuote(loc))
 	if err != nil {
 		return nil, err
 	}
@@ -1052,14 +1194,14 @@ func (s *Session) Breakpoint(ctx context.Context, loc string, temporary bool, co
 }
 
 func (s *Session) BreakpointDelete(ctx context.Context, id string) (map[string]any, error) {
-	if _, err := s.gdb.Command(ctx, "-break-delete "+miQuote(id)); err != nil {
+	if _, err := s.miCommand(ctx, "-break-delete "+miQuote(id)); err != nil {
 		return nil, err
 	}
 	return map[string]any{"deleted": true, "breakpoint_id": id}, nil
 }
 
 func (s *Session) Continue(ctx context.Context) (map[string]any, error) {
-	if _, err := s.gdb.Command(ctx, "-exec-continue"); err != nil {
+	if _, err := s.miCommand(ctx, "-exec-continue"); err != nil {
 		return nil, err
 	}
 	s.setRunningIfActive()
@@ -1070,7 +1212,7 @@ func (s *Session) Continue(ctx context.Context) (map[string]any, error) {
 }
 
 func (s *Session) Interrupt(ctx context.Context) (map[string]any, error) {
-	if _, err := s.gdb.Command(ctx, "-exec-interrupt --all"); err != nil {
+	if _, err := s.miCommand(ctx, "-exec-interrupt --all"); err != nil {
 		return nil, err
 	}
 	if s.mgr.journal != nil {
@@ -1084,7 +1226,7 @@ func (s *Session) Step(ctx context.Context, kind string) (map[string]any, error)
 	if cmd == "" {
 		return nil, errors.New("INVALID_ARGUMENT: kind must be step, next, finish, stepi, or nexti")
 	}
-	if _, err := s.gdb.Command(ctx, cmd); err != nil {
+	if _, err := s.miCommand(ctx, cmd); err != nil {
 		return nil, err
 	}
 	s.setRunningIfActive()
@@ -1092,7 +1234,7 @@ func (s *Session) Step(ctx context.Context, kind string) (map[string]any, error)
 }
 
 func (s *Session) Threads(ctx context.Context) (map[string]any, error) {
-	rec, err := s.gdb.Command(ctx, "-thread-info")
+	rec, err := s.miCommand(ctx, "-thread-info")
 	if err != nil {
 		return nil, err
 	}
@@ -1113,7 +1255,7 @@ func (s *Session) Threads(ctx context.Context) (map[string]any, error) {
 }
 
 func (s *Session) SelectThread(ctx context.Context, id string) (map[string]any, error) {
-	if _, err := s.gdb.Command(ctx, "-thread-select "+miQuote(id)); err != nil {
+	if _, err := s.miCommand(ctx, "-thread-select "+miQuote(id)); err != nil {
 		return nil, err
 	}
 	s.ThreadID = id
@@ -1124,7 +1266,7 @@ func (s *Session) Backtrace(ctx context.Context, max int) (map[string]any, error
 	if max <= 0 || max > 128 {
 		max = 128
 	}
-	rec, err := s.gdb.Command(ctx, fmt.Sprintf("-stack-list-frames 0 %d", max-1))
+	rec, err := s.miCommand(ctx, fmt.Sprintf("-stack-list-frames 0 %d", max-1))
 	if err != nil {
 		return nil, err
 	}
@@ -1136,7 +1278,7 @@ func (s *Session) Backtrace(ctx context.Context, max int) (map[string]any, error
 }
 
 func (s *Session) Evaluate(ctx context.Context, expr string) (map[string]any, error) {
-	rec, err := s.gdb.Command(ctx, "-data-evaluate-expression "+miQuote(expr))
+	rec, err := s.miCommand(ctx, "-data-evaluate-expression "+miQuote(expr))
 	if err != nil {
 		return nil, err
 	}
@@ -1145,7 +1287,7 @@ func (s *Session) Evaluate(ctx context.Context, expr string) (map[string]any, er
 }
 
 func (s *Session) Registers(ctx context.Context) (map[string]any, error) {
-	rec, err := s.gdb.Command(ctx, "-data-list-register-values x")
+	rec, err := s.miCommand(ctx, "-data-list-register-values x")
 	if err != nil {
 		return nil, err
 	}
@@ -1156,7 +1298,7 @@ func (s *Session) MemoryRead(ctx context.Context, expr string, length int) (Memo
 	if length <= 0 || length > MaxMemoryRead {
 		return MemoryReadResult{}, errors.New("INVALID_ARGUMENT: length out of range")
 	}
-	rec, err := s.gdb.Command(ctx, fmt.Sprintf("-data-read-memory-bytes %s %d", miQuote(expr), length))
+	rec, err := s.miCommand(ctx, fmt.Sprintf("-data-read-memory-bytes %s %d", miQuote(expr), length))
 	if err != nil {
 		return MemoryReadResult{}, err
 	}
@@ -1202,6 +1344,9 @@ func (s *Session) Wait(ctx context.Context, timeout time.Duration) map[string]an
 }
 
 func (s *Session) Detach(ctx context.Context) (map[string]any, error) {
+	if s.authority != nil {
+		return s.detachCritical(ctx)
+	}
 	if s.gdb != nil {
 		_, _ = s.gdb.Command(ctx, "-target-detach")
 		_, _ = s.gdb.Command(ctx, "-gdb-exit")
@@ -1216,6 +1361,9 @@ func (s *Session) Detach(ctx context.Context) (map[string]any, error) {
 }
 
 func (s *Session) Stop(ctx context.Context) error {
+	if s.authority != nil {
+		return s.stopCritical(ctx)
+	}
 	if s.isTerminal() {
 		s.cleanup(ctx, true, true)
 		if s.mgr.journal != nil {
@@ -1333,7 +1481,7 @@ func (s *Session) writeTargetStdin() {
 		}
 		readyGen := s.stdinReadyGeneration()
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, err := s.mgr.hcClient().Request(cctx, hc2.TypeExecStdinData, mustStdinPayload(s.ExecRef, chunk))
+		_, err := s.execRequest(cctx, hc2.TypeExecStdinData, mustStdinPayload(s.ExecRef, chunk))
 		cancel()
 		if err == nil {
 			s.addTargetTx(len(chunk))
@@ -1365,6 +1513,11 @@ func (s *Session) writeTargetStdin() {
 
 func (s *Session) nextRSPChunk() ([]byte, bool) {
 	for {
+		select {
+		case <-s.done:
+			return nil, false
+		default:
+		}
 		s.rspMu.Lock()
 		if len(s.rspPending) > 0 {
 			n := len(s.rspPending)
@@ -1445,7 +1598,7 @@ func (s *Session) waitStdinReady(gen uint64) bool {
 func (s *Session) isTerminal() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.State == "ERROR" || s.State == "LOST" || s.State == "DETACHED" || s.State == "EXITED"
+	return s.State == "ERROR" || s.State == "LOST" || s.State == "DETACHED" || s.State == "EXITED" || s.State == "QUARANTINED"
 }
 
 func (s *Session) isActive() bool {
@@ -1739,7 +1892,7 @@ func (s *Session) gdbEvents() {
 
 func (s *Session) setState(state, reason string) {
 	s.mu.Lock()
-	if (s.State == "ERROR" || s.State == "LOST" || s.State == "DETACHED") &&
+	if (s.State == "ERROR" || s.State == "LOST" || s.State == "DETACHED" || s.State == "QUARANTINED") &&
 		state != "ERROR" && state != "LOST" && state != "DETACHED" {
 		s.mu.Unlock()
 		return
@@ -1769,6 +1922,24 @@ func (s *Session) setRunningIfActive() {
 }
 
 func (s *Session) fail(state string, err error) {
+	if s.authority != nil {
+		s.mu.Lock()
+		expected := s.cleanupRequested || s.cleaned || s.remoteResolved
+		s.mu.Unlock()
+		if expected {
+			return
+		}
+		s.quarantine(err)
+		// EXEC events run on the HC2 reader. Never synchronously wait for a
+		// response from that same reader inside a callback. The pin already
+		// exists; this bounded owner-scoped update only tightens its state.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = s.authority.Quarantine(ctx, hc2.DebugReasonBridge)
+		}()
+		return
+	}
 	s.mu.Lock()
 	if s.State == "DETACHED" || s.State == "ERROR" || s.State == "LOST" {
 		s.mu.Unlock()
@@ -1801,13 +1972,13 @@ func (s *Session) fail(state string, err error) {
 
 func (s *Session) cleanup(ctx context.Context, force bool, removeSession bool) {
 	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	s.mu.Lock()
 	alreadyCleaned := s.cleaned
 	if !alreadyCleaned {
 		s.cleaned = true
 		s.tombstoneAt = time.Now()
 	}
-	s.cleanupMu.Unlock()
-	s.mu.Lock()
 	cancel := s.connectCancel
 	s.connectCancel = nil
 	ln := s.ln
@@ -1843,20 +2014,42 @@ func (s *Session) cleanup(ctx context.Context, force bool, removeSession bool) {
 		} else if ref != 0 {
 			s.releaseExec(ctx, ref)
 		}
-		_ = os.Remove(s.socketPath)
+		s.removeOwnedSocket()
 		s.mgr.mu.Lock()
 		delete(s.mgr.byRef, ref)
 		s.mgr.pruneTombstonesLocked(16)
 		s.mgr.mu.Unlock()
 	}
 	if removeSession {
-		_ = os.Remove(s.socketPath)
+		s.removeOwnedSocket()
 	}
 	if removeSession {
 		s.mgr.mu.Lock()
 		delete(s.mgr.byRef, ref)
 		delete(s.mgr.sessions, s.Token)
 		s.mgr.mu.Unlock()
+	}
+}
+
+// Never unlink a colliding endpoint we failed to bind, or a replacement inode.
+// The parent directory is private and inode-pinned by the MCP runtime.
+func (s *Session) removeOwnedSocket() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info := s.socketInfo
+	inode := s.socketInode
+	// Cleanup is one-shot. A later call must not use a stale inode number.
+	s.socketInfo = nil
+	s.socketInode = nil
+	if inode != nil {
+		defer inode.Close()
+	}
+	if info == nil {
+		return
+	}
+	current, err := os.Lstat(s.socketPath)
+	if err == nil && current.Mode()&os.ModeSocket != 0 && os.SameFile(info, current) {
+		_ = os.Remove(s.socketPath)
 	}
 }
 
@@ -1887,7 +2080,7 @@ func (s *Session) cleanupAttachInferior(ctx context.Context, gdb *gdbmi.Process,
 
 func (s *Session) requestExecStdinClose(ctx context.Context, ref uint64) bool {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	_, err := s.mgr.hcClient().Request(cctx, hc2.TypeExecStdinClose, hc2.U64Payload(ref))
+	_, err := s.execRequest(cctx, hc2.TypeExecStdinClose, hc2.U64Payload(ref))
 	cancel()
 	return err == nil
 }
@@ -1910,11 +2103,11 @@ func (s *Session) waitExecDone(ctx context.Context, d time.Duration) bool {
 
 func (s *Session) forceTerminateExec(ctx context.Context, ref uint64) {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	_, _ = s.mgr.hcClient().Request(cctx, hc2.TypeExecSignal, hc2.SignalPayload(ref, hc2.SigTERM))
+	_, _ = s.execRequest(cctx, hc2.TypeExecSignal, hc2.SignalPayload(ref, hc2.SigTERM))
 	cancel()
 	if !s.waitExecDone(ctx, 500*time.Millisecond) {
 		cctx, cancel = context.WithTimeout(ctx, 2*time.Second)
-		_, _ = s.mgr.hcClient().Request(cctx, hc2.TypeExecSignal, hc2.SignalPayload(ref, hc2.SigKILL))
+		_, _ = s.execRequest(cctx, hc2.TypeExecSignal, hc2.SignalPayload(ref, hc2.SigKILL))
 		cancel()
 		_ = s.waitExecDone(ctx, 500*time.Millisecond)
 	}
@@ -1923,7 +2116,7 @@ func (s *Session) forceTerminateExec(ctx context.Context, ref uint64) {
 
 func (s *Session) releaseExec(ctx context.Context, ref uint64) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, _ = s.mgr.hcClient().Request(cctx, hc2.TypeExecRelease, hc2.U64Payload(ref))
+	_, _ = s.execRequest(cctx, hc2.TypeExecRelease, hc2.U64Payload(ref))
 	cancel()
 }
 
@@ -1953,12 +2146,17 @@ func (m *Manager) pruneTombstonesLocked(limit int) {
 	}
 	for count > limit {
 		var oldest *Session
+		var oldestAt time.Time
 		for _, s := range m.sessions {
 			if s.isActive() {
 				continue
 			}
-			if oldest == nil || s.tombstoneAt.Before(oldest.tombstoneAt) {
+			s.mu.Lock()
+			at := s.tombstoneAt
+			s.mu.Unlock()
+			if oldest == nil || at.Before(oldestAt) {
 				oldest = s
+				oldestAt = at
 			}
 		}
 		if oldest == nil {

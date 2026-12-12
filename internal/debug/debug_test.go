@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"lmux/internal/gdbmi"
 	"lmux/internal/hc2"
 )
@@ -324,7 +326,7 @@ func TestDebugLifecycleFakeGDB(t *testing.T) {
 	if _, err := s.Continue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	w := s.Wait(ctx, time.Second)
+	w := waitSessionStopReason(t, s, "breakpoint-hit")
 	if w["state"] != "STOPPED" || w["stop_reason"] != "breakpoint-hit" {
 		t.Fatalf("bad wait: %#v", w)
 	}
@@ -374,9 +376,15 @@ func TestDebugAsyncStepInterruptDoesNotWaitForStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if step["state"] != "RUNNING" {
-		t.Fatalf("step should return after ^running with session RUNNING, got %#v", step)
+	if step["state"] != "RUNNING" && step["state"] != "STOPPED" {
+		t.Fatalf("unexpected step snapshot after ^running: %#v", step)
 	}
+	// ^running completes the command before the separate *running event is
+	// necessarily consumed. A snapshot may still contain the initial STOPPED.
+	// This fake never stops the step until Interrupt: returning successfully
+	// already proves Step did not wait for a stop. Synchronize on the async
+	// running event before testing Interrupt, not on goroutine scheduling.
+	waitSessionState(t, s, "RUNNING")
 	intr, err := s.Interrupt(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -810,11 +818,17 @@ func TestRealGDBMultiarchProductionPathAcceptsUnixSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	waitUntil(t, func() bool { return s.acceptAttempted && s.acceptSucceeded }, "real GDB accept")
+	select {
+	case <-s.connReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("real GDB did not connect")
+	}
+	s.mu.Lock()
 	if !s.acceptAttempted || !s.acceptSucceeded {
 		t.Fatalf("real gdb did not connect to production listener: attempted=%t succeeded=%t err=%q startErr=%v",
 			s.acceptAttempted, s.acceptSucceeded, s.acceptError, err)
 	}
+	s.mu.Unlock()
 	raw := string(s.gdb.LastTargetSelectBytes())
 	if !strings.Contains(raw, "-target-select remote ") || !strings.Contains(raw, s.socketPath) || strings.Contains(raw, "unix::") || strings.Contains(raw, "\r") {
 		t.Fatalf("bad real-gdb target-select bytes: %q path=%s err=%v", raw, s.socketPath, err)
@@ -990,23 +1004,19 @@ func TestDebugStartFailureCleanup(t *testing.T) {
 
 func TestDebugStartTargetExitedWinsOverClosedPipe(t *testing.T) {
 	t.Setenv("LMUX_DEBUG_FAKE_GDB", "1")
-	t.Setenv("LMUX_DEBUG_FAKE_GDB_TARGET_SELECT_DELAY_MS", "80")
 	dir := t.TempDir()
 	sym := writeSymbols(t, dir)
-	var m *Manager
 	fhc := &fakeHC2{}
-	fhc.onStart = func(ref uint64) {
-		time.Sleep(10 * time.Millisecond)
-		m.ExecOutput("stderr", ref, []byte("TARGET_GDBSERVER_ERROR"))
-		m.ExecState(hc2.ExecState{Ref: ref, State: 4, ExitCode: 42})
-	}
-	m = NewManager(Config{RuntimeDir: dir, GDBPath: os.Args[0], TargetGDBServer: "/gdbserver", MaxSessions: 2}, fhc, nil)
+	m := NewManager(Config{RuntimeDir: dir, GDBPath: os.Args[0], TargetGDBServer: "/gdbserver", MaxSessions: 2}, fhc, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	s, err := m.Start(ctx, StartRequest{Mode: "launch", Symbols: sym, Program: "/bin/app"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Startup completion is the barrier, not a 10ms race with GDB initialization.
+	m.ExecOutput("stderr", s.ExecRef, []byte("TARGET_GDBSERVER_ERROR"))
+	m.ExecState(hc2.ExecState{Ref: s.ExecRef, State: 4, ExitCode: 42})
 	waitSessionState(t, s, "LOST")
 	msg := fmt.Sprint(s.Status()["last_error"])
 	if !strings.Contains(msg, "GDBSERVER_EXITED") || !strings.Contains(msg, "TARGET_GDBSERVER_ERROR") || strings.Contains(msg, "closed pipe") {
@@ -2140,6 +2150,21 @@ func waitSessionState(t *testing.T, s *Session, want string) map[string]any {
 	return nil
 }
 
+func waitSessionStopReason(t *testing.T, s *Session, reason string) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := s.Status()
+		if st["state"] == "STOPPED" && st["stop_reason"] == reason {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for stop reason %q: %#v", reason, st)
+		}
+		s.Wait(context.Background(), 50*time.Millisecond)
+	}
+}
+
 func assertSocketPath(t *testing.T, path string) {
 	t.Helper()
 	st, err := os.Lstat(path)
@@ -2148,6 +2173,115 @@ func assertSocketPath(t *testing.T, path string) {
 	}
 	if st.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("path is not a unix socket: %s mode=%s", path, st.Mode())
+	}
+}
+
+func TestSocketCollisionCleanupNeverUnlinksForeignEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "foreign.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	m := NewManager(Config{RuntimeDir: dir}, &fakeHC2{}, nil)
+	s := &Session{mgr: m, socketPath: path, done: make(chan struct{})}
+	if err := s.start(context.Background()); err == nil {
+		t.Fatal("colliding listener accepted")
+	}
+	s.cleanup(context.Background(), true, true)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("failed startup removed foreign endpoint", err)
+	}
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal("foreign listener damaged", err)
+	}
+	c.Close()
+}
+
+func TestSocketReplacementCleanupPreservesForeignInode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "socket")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{socketPath: path, socketInfo: info}
+	s.removeOwnedSocket()
+	if data, err := os.ReadFile(path); err != nil || string(data) != "foreign" {
+		t.Fatal("replacement inode removed", err)
+	}
+}
+
+func TestSocketInodePinCleanup(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(strconv.FormatBool(replace), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "socket")
+			ln, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln.(*net.UnixListener).SetUnlinkOnClose(false)
+			fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pin := os.NewFile(uintptr(fd), path)
+			defer pin.Close()
+			info, err := pin.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln.Close()
+			s := &Session{socketPath: path, socketInfo: info, socketInode: pin}
+			if replace {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				foreign, err := net.Listen("unix", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer foreign.Close()
+				current, err := os.Lstat(path)
+				if err != nil || os.SameFile(info, current) {
+					t.Fatal("pinned inode reused", current, err)
+				}
+			}
+			s.removeOwnedSocket()
+			if _, err := pin.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatal("inode pin leaked", err)
+			}
+			_, err = os.Lstat(path)
+			if replace && err != nil {
+				t.Fatal("foreign socket removed", err)
+			}
+			if !replace && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("owned socket retained", err)
+			}
+			// A repeated cleanup cannot act on a stale ownership snapshot.
+			if !replace {
+				if err := os.WriteFile(path, []byte("foreign"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.removeOwnedSocket()
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatal("repeat cleanup removed replacement", err)
+			}
+		})
 	}
 }
 

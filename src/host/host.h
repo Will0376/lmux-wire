@@ -96,9 +96,120 @@ struct v2_target_service_status {
 #define V2_HOST_STRUCTURED_FILE_ERROR_MAX 160
 #define V2_HOST_STRUCTURED_FILE_NAMESPACE_MAX 64
 #define V2_HOST_STRUCTURED_FILE_TOKEN_MAX 128
+#define V2_HOST_HC2_CLIENTS 8
+#define V2_HOST_HC2_SESSIONS 16
+#define V2_HOST_HC2_SESSION_IDLE_MS 300000
+#define V2_HOST_HC2_RX_BYTES 16384u
+#define V2_HOST_HC2_RX_FRAMES 4u
+#define V2_HOST_HC2_TX_BYTES 16384u
+#define V2_HOST_HC2_TX_FRAMES 16u
+#define V2_HOST_HC2_REPLY_SLOTS (V2_HOST_STRUCTURED_CTL_QUEUE_MAX + 1)
+
+/* Never identify a connection by its fd. Zero epoch/serial is invalid. */
+struct v2_hc2_key {
+    uint64_t epoch;
+    uint64_t serial;
+    unsigned slot;
+};
+
+struct v2_hc2_authority {
+    uint64_t session;
+    uint64_t generation;
+};
+
+#define V2_HOST_ADMIN_CLIENTS 4
+#define V2_HOST_ADMIN_REPLY 16384
+#define V2_HOST_RECOVERY_RECORDS 16
+/* Diagnostic values only: no credentials, buffers or mutable EXEC pointers. */
+struct v2_host_recovery_record {
+    uint64_t epoch, ref, owner, generation, incarnation, exec_id;
+    struct v2_hc2_key origin;
+    uint8_t exec_class, debug_state, debug_token[16];
+    uint32_t debug_reason;
+    size_t start_dispatched;
+    int control_ambiguous, process_terminal, lost;
+    uint8_t terminal_state;
+    uint32_t exit_code, term_signal;
+};
+struct v2_host_admin_client {
+    int fd;
+    size_t in_len, out_len, out_pos;
+    int overflow;
+    long long deadline;
+    char in[256];
+    char out[V2_HOST_ADMIN_REPLY];
+};
+
+struct v2_hc2_operator_pin {
+    uint64_t session;
+    uint64_t token;
+    uint64_t generation;
+    int recovery;
+    uint64_t critical_ref; /* managed resource, never generic client unpin */
+};
+
+struct v2_hc2_operator {
+    uint64_t owner;
+    uint64_t generation;
+    uint64_t waiters[V2_HOST_HC2_SESSIONS];
+    unsigned wait_len;
+    unsigned guards;
+    int grant_pending; /* one FIFO handoff admission opportunity */
+    int yield;
+    int exhausted;
+    uint8_t state;
+    struct v2_hc2_authority retiring;
+    struct v2_hc2_authority uncertain;
+    uint64_t uncertain_incarnation;
+    uint64_t uncertain_ref;
+    struct v2_hc2_operator_pin pins[V2_HOST_HC2_SESSIONS];
+};
+
+struct v2_hc2_client {
+    int fd;
+    struct v2_hc2_key key;
+    int ready;
+    int failed;
+    uint64_t session; /* Internal generation, never a resume credential. */
+    uint64_t compatibility_session;
+    int operations_started;
+    int foreground; /* connection-key authority; never a logical session */
+    long peer_pid;
+    unsigned long peer_uid;
+    unsigned long peer_gid;
+    uint8_t rx[LMUX_HC2_RX_CAP];
+    size_t rx_len;
+    uint8_t tx[LMUX_HC2_TX_CAP];
+    size_t tx_len;
+    size_t tx_pos;
+    size_t tx_frame_left;
+    size_t tx_budget;
+    unsigned tx_frames;
+    uint64_t replies[V2_HOST_HC2_REPLY_SLOTS];
+    size_t reply_bytes[V2_HOST_HC2_REPLY_SLOTS];
+    uint8_t reply_more[V2_HOST_HC2_REPLY_SLOTS];
+    size_t reserved;
+};
+
+struct v2_hc2_session {
+    uint64_t generation; /* zero = free; never reused in this daemon */
+    uint8_t id[LMUX_HC2_SESSION_ID_LEN];
+    uint8_t secret[LMUX_HC2_SESSION_SECRET_LEN];
+    unsigned long uid;
+    unsigned long gid;
+    struct v2_hc2_key attachment;
+    long long detached_ms;
+    int compatibility;
+    int operator_aware;
+    int operator_released;
+    uint8_t operator_state;
+};
 
 struct v2_host_structured_file_operation {
     int used;
+    struct v2_hc2_key origin;
+    uint64_t owner_session; /* zero means legacy connection ownership */
+    struct v2_hc2_authority authority; /* admission audit, not transfer lifetime */
     uint64_t op_id;
     uint64_t local_conn;
     uint64_t peer_conn;
@@ -119,6 +230,22 @@ struct v2_host_structured_file_operation {
 
 struct v2_host_structured_exec {
     int used;
+    struct v2_hc2_key origin;
+    uint64_t owner_session;
+    struct v2_hc2_authority authority;
+    struct v2_hc2_authority stdin_authority;
+    int noncritical; /* trusted internal classification hook; default unknown */
+    uint8_t exec_class;
+    uint8_t debug_state;
+    uint32_t debug_reason;
+    uint8_t debug_token[16]; /* owner-scoped correlation, not authority */
+    int process_terminal; /* authoritative exit, independent of output drain */
+    int stdin_fenced;
+    uint32_t stdin_error;
+    int control_ambiguous;
+    int recovery_required; /* forced/ambiguous unknown resource survives LOST */
+    int foreground;
+    size_t start_dispatched;
     uint64_t ref;
     uint64_t exec_id;
     uint64_t incarnation;
@@ -167,15 +294,22 @@ enum v2_host_structured_control_kind {
 
 struct v2_host_structured_control_op {
     enum v2_host_structured_control_kind kind;
+    int internal;
+    struct v2_hc2_key origin;
     uint64_t request_id;
     uint64_t ref;
+    struct v2_hc2_authority authority;
+    size_t dispatched;
+    int ambiguous;
 };
 
 struct v2_host_structured_pending_frame {
+    struct v2_hc2_key origin;
     uint16_t type;
     uint16_t flags;
     uint64_t request_id;
     uint32_t payload_len;
+    struct v2_hc2_authority authority;
     uint8_t payload[LMUX_HC2_MAX_PAYLOAD];
 };
 
@@ -188,6 +322,9 @@ struct v2_host {
     uint32_t next_req_id;
     const char *control_path;
     int control_listen_fd;
+    int admin_listen_fd;
+    char admin_path[108];
+    struct v2_host_admin_client admin_clients[V2_HOST_ADMIN_CLIENTS];
     int control_fd;
     int carrier_control_fd;
     int carrier_switch_waiting;
@@ -195,14 +332,19 @@ struct v2_host {
     size_t control_in_len;
     const char *structured_path;
     int structured_listen_fd;
-    int structured_fd;
     int structured_created_path;
-    int structured_ready;
-    uint8_t structured_rx[LMUX_HC2_RX_CAP];
-    size_t structured_rx_len;
-    uint8_t structured_tx[LMUX_HC2_TX_CAP];
-    size_t structured_tx_len;
-    size_t structured_tx_pos;
+    struct v2_hc2_client hc2_clients[V2_HOST_HC2_CLIENTS];
+    struct v2_hc2_session hc2_sessions[V2_HOST_HC2_SESSIONS];
+    uint64_t hc2_session_epoch;
+    uint64_t hc2_session_next;
+    uint64_t hc2_epoch;
+    uint64_t hc2_next_serial;
+    struct v2_hc2_key hc2_controller; /* Legacy adapter candidate, NOT authority. */
+    struct v2_hc2_operator operator;
+    struct v2_hc2_authority hc2_admission;
+    struct v2_hc2_key hc2_dispatch; /* Scoped synchronous request origin. */
+    unsigned hc2_round;
+    int structured_internal_turn;
     uint64_t structured_next_ref;
     uint64_t structured_known_exec_incarnation;
     int structured_exec_info_pending;
@@ -211,7 +353,9 @@ struct v2_host {
     int structured_control_queue_head;
     int structured_control_queue_len;
     int structured_exec_poll_next;
+    unsigned structured_exec_data_next;
     struct v2_host_structured_exec structured_execs[V2_HOST_STRUCTURED_MAX_EXECS];
+    struct v2_host_recovery_record recovery_records[V2_HOST_RECOVERY_RECORDS];
     uint64_t structured_next_file_op_id;
     struct v2_host_structured_file_operation
         structured_file_operations[V2_HOST_STRUCTURED_FILE_HISTORY];
@@ -377,6 +521,9 @@ size_t v2_runtime_stream_write(struct v2_app *a, uint64_t stream_id,
 size_t v2_runtime_stream_rx_len(struct v2_app *a, uint64_t stream_id);
 size_t v2_runtime_stream_tx_len(struct v2_app *a, uint64_t stream_id);
 int v2_runtime_close_stream(struct v2_app *a, uint64_t stream_id);
+int v2_runtime_abandon_exec_streams(struct v2_app *a, const uint64_t streams[3]);
+int v2_host_recovery_retire(struct v2_app *a, struct v2_host *h, uint64_t ref,
+                            const char **blocker);
 void v2_runtime_count_stream_open(struct v2_app *a);
 void v2_runtime_count_stream_close(struct v2_app *a);
 
@@ -473,9 +620,35 @@ void v2_host_control_on_boot_response(struct v2_app *a, struct v2_host *h,
 
 int v2_host_structured_start(struct v2_host *h);
 void v2_host_structured_accept(struct v2_host *h);
-short v2_host_structured_poll_events(const struct v2_host *h);
+short v2_host_structured_poll_events(const struct v2_hc2_client *c);
+int v2_host_structured_pending(const struct v2_hc2_client *c);
+int v2_host_operator_valid(const struct v2_host *h, struct v2_hc2_authority auth);
+uint32_t v2_host_operator_blockers(const struct v2_host *h, uint64_t owner);
+uint32_t v2_host_operator_recovery(const struct v2_host *h);
+int v2_host_operator_acquire(struct v2_host *h, uint64_t session);
+int v2_host_operator_release(struct v2_host *h, struct v2_hc2_authority auth);
+void v2_host_operator_step(struct v2_host *h);
+void v2_host_operator_disconnect(struct v2_host *h, uint64_t session);
+void v2_host_operator_forget(struct v2_host *h, uint64_t session);
+int v2_host_operator_force(struct v2_host *h); /* event-loop boundary only */
+int v2_host_operator_admin_release(struct v2_host *h);
+int v2_host_admin_start(struct v2_host *h);
+void v2_host_admin_accept(struct v2_host *h);
+void v2_host_admin_service(struct v2_app *a, struct v2_host *h, unsigned slot, short revents);
+void v2_host_admin_expire(struct v2_host *h);
+int v2_host_operator_pin(struct v2_host *h, uint64_t session, uint64_t token, int active);
+int v2_host_operator_classify_exec(struct v2_host *h, uint64_t ref, int noncritical);
+void v2_host_debug_step(struct v2_host *h);
+void v2_host_debug_quarantine(struct v2_host_structured_exec *e, uint32_t reason);
+void v2_host_structured_fence(struct v2_host *h, struct v2_hc2_authority old);
+int v2_host_structured_control_allowed(struct v2_host *h);
+void v2_host_structured_control_fenced(struct v2_host *h);
+int v2_host_structured_exec_outputs_drained(struct v2_app *a,
+                                            struct v2_host_structured_exec *e);
 void v2_host_structured_service(struct v2_app *a, struct v2_host *h,
-                                const struct v2_host_status *st, short revents);
+                                const struct v2_host_status *st, unsigned slot,
+                                int fd, struct v2_hc2_key key, short revents);
+void v2_host_structured_drop(struct v2_app *a, struct v2_host *h, unsigned slot);
 void v2_host_structured_tick(struct v2_app *a, struct v2_host *h,
                              const struct v2_host_status *st);
 void v2_host_structured_on_exec_info(struct v2_host *h,

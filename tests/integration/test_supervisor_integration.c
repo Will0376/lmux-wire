@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -539,10 +540,57 @@ static uint64_t hc2_test_get_u64(const uint8_t *p)
         ((uint64_t)lmux_get_le32(p + 4) << 32);
 }
 
+static struct {
+    int fd;
+    ino_t ino;
+    dev_t dev;
+    uint64_t generation;
+} hc2_test_authorities[16];
+static unsigned hc2_test_authority_next;
+
+static void hc2_test_authority(int fd, uint64_t generation)
+{
+    struct stat st;
+    if (fstat(fd, &st) < 0) abort();
+    unsigned slot = hc2_test_authority_next++ % 16;
+    for (unsigned i = 0; i < 16; i++)
+        if (hc2_test_authorities[i].fd == fd) slot = i;
+    hc2_test_authorities[slot].fd = fd;
+    hc2_test_authorities[slot].ino = st.st_ino;
+    hc2_test_authorities[slot].dev = st.st_dev;
+    hc2_test_authorities[slot].generation = generation;
+}
+
+static int hc2_test_mutation(uint16_t type)
+{
+    return type == LMUX_HC2_EXEC_START || type == LMUX_HC2_EXEC_SIGNAL ||
+        type == LMUX_HC2_EXEC_RELEASE || type == LMUX_HC2_EXEC_STDIN_DATA ||
+        type == LMUX_HC2_EXEC_STDIN_CLOSE || type == LMUX_HC2_FILE_CANCEL ||
+        type == LMUX_HC2_FILE_PUT_START || type == LMUX_HC2_FILE_GET_START ||
+        type == LMUX_HC2_FILE_PUT_START_IDEMPOTENT ||
+        type == LMUX_HC2_FILE_GET_START_IDEMPOTENT;
+}
+
 static int hc2_send_frame(int fd, uint16_t type, uint64_t req,
-                          const uint8_t *payload, uint32_t len)
+                           const uint8_t *payload, uint32_t len)
 {
     uint8_t hdr[LMUX_HC2_HEADER_LEN];
+    uint8_t envelope[LMUX_HC2_MAX_PAYLOAD] = {0};
+    if (hc2_test_mutation(type)) {
+        struct stat st;
+        if (fstat(fd, &st) < 0) return -1;
+        for (unsigned i = 0; i < 16; i++)
+            if (hc2_test_authorities[i].fd == fd &&
+                hc2_test_authorities[i].ino == st.st_ino &&
+                hc2_test_authorities[i].dev == st.st_dev) {
+                if (len > sizeof(envelope) - 16) return -1;
+                hc2_test_put_u64(envelope, hc2_test_authorities[i].generation);
+                lmux_put_le16(envelope + 8, type);
+                if (len) memcpy(envelope + 16, payload, len);
+                payload = envelope; len += 16; type = LMUX_HC2_OPERATOR_MUTATION;
+                break;
+            }
+    }
     if (len > LMUX_HC2_MAX_PAYLOAD)
         return -1;
     lmux_put_le32(hdr, LMUX_HC2_MAGIC);
@@ -614,7 +662,7 @@ static int hc2_read_frame_limit(int fd, uint16_t *type, uint64_t *req,
         uint32_t payload_len;
         size_t want;
         if (rd->have >= rd->need) {
-            if (rd->need == LMUX_HC2_HEADER_LEN) {
+            if (rd->initialized == 1) {
                 if (lmux_get_le32(rd->buf) != LMUX_HC2_MAGIC ||
                     lmux_get_le16(rd->buf + 4) != LMUX_HC2_VERSION) {
                     hc2_reader_reset_fd(fd);
@@ -626,6 +674,7 @@ static int hc2_read_frame_limit(int fd, uint16_t *type, uint64_t *req,
                     return HC2_READ_PROTOCOL;
                 }
                 rd->need = LMUX_HC2_HEADER_LEN + payload_len;
+                rd->initialized = 2; /* also when payload length is zero */
                 if (rd->have >= rd->need)
                     continue;
             } else {
@@ -781,6 +830,16 @@ static int hc2_reader_fragmentation_selftest(void)
             type != LMUX_HC2_ERROR || req != 105)
             goto fail;
     }
+    close(sp[0]); close(sp[1]); sp[0] = sp[1] = -1;
+
+    stage = "zero-length response";
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) < 0)
+        return -1;
+    flen = hc2_build_frame(frame, sizeof(frame), LMUX_HC2_SESSION_CLOSED, 106, NULL, 0);
+    if (flen != LMUX_HC2_HEADER_LEN || write_all(sp[0], frame, flen) < 0 ||
+        hc2_read_frame(sp[1], &type, &req, payload, &len, 1000) != HC2_READ_OK ||
+        type != LMUX_HC2_SESSION_CLOSED || req != 106 || len)
+        goto fail;
     close(sp[0]); close(sp[1]); sp[0] = sp[1] = -1;
 
     stage = "eof mid-frame";
@@ -1012,19 +1071,43 @@ static int hc2_malformed_smoke(const char *path)
     return 0;
 }
 
-static int hc2_second_client_rejected(const char *path)
+static int hc2_status_roundtrip(int fd, uint64_t request_id);
+
+static int hc2_second_client_status_only(const char *path, int owner)
 {
-    int fd = wait_connect(path, 1000);
-    uint8_t p;
+    int fd = hc2_connect_hello(path);
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD];
+    uint16_t type;
+    uint64_t req;
+    uint32_t len;
+    int rc = -1;
     if (fd < 0)
         return -1;
-    (void)wait_fd_event(fd, POLLHUP | POLLERR | POLLNVAL, 500);
-    if (read(fd, &p, 1) > 0) {
-        close(fd);
-        return -1;
-    }
+    /* Same numeric ids, different expected frame types, both outstanding. */
+    if (hc2_send_frame(owner, LMUX_HC2_STATUS_REQUEST, 1001, NULL, 0) < 0 ||
+        hc2_send_frame(fd, LMUX_HC2_STATUS_DETAIL_REQUEST, 1001, NULL, 0) < 0 ||
+        hc2_read_frame(fd, &type, &req, p, &len, 3000) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY || req != 1001 ||
+        len < 2 || lmux_get_le16(p) != 1 ||
+        hc2_read_frame(owner, &type, &req, p, &len, 3000) < 0 ||
+        type != LMUX_HC2_STATUS_REPLY || req != 1001 ||
+        hc2_send_frame(fd, LMUX_HC2_STATUS_REQUEST, 1002, NULL, 0) < 0 ||
+        hc2_send_frame(owner, LMUX_HC2_STATUS_DETAIL_REQUEST, 1002, NULL, 0) < 0 ||
+        hc2_read_frame(owner, &type, &req, p, &len, 3000) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY || req != 1002 ||
+        hc2_read_frame(fd, &type, &req, p, &len, 3000) < 0 ||
+        type != LMUX_HC2_STATUS_REPLY || req != 1002 ||
+        hc2_send_frame(fd, LMUX_HC2_EXEC_START, 1003, NULL, 0) < 0 ||
+        hc2_expect_error(fd, 1003, LMUX_HC2_E_BUSY) < 0 ||
+        hc2_send_frame(fd, LMUX_HC2_EXEC_SIGNAL, 1004, NULL, 0) < 0 ||
+        hc2_expect_error(fd, 1004, LMUX_HC2_E_BUSY) < 0)
+        goto out;
+    rc = 0;
+out:
     close(fd);
-    return 0;
+    if (rc == 0)
+        rc = hc2_status_roundtrip(owner, 1005);
+    return rc;
 }
 
 static int hc2_put_string(uint8_t *p, size_t cap, size_t *off, const char *s)
@@ -1972,6 +2055,26 @@ static pid_t spawn_host_structured(const char *carrier, const char *control,
                   "--structured-control", structured,
                   "--pty", pty1, "--file", file1, (char *)NULL);
         }
+        _exit(127);
+    }
+    return pid;
+}
+
+static pid_t spawn_host_operator(const char *carrier, const char *control,
+                                 const char *structured, const char *pty1,
+                                 const char *file1, int child_fd, int parent_fd)
+{
+    pid_t pid = fork();
+    if (!pid) {
+        char fd[32];
+        close(parent_fd);
+        snprintf(fd, sizeof(fd), "%d", child_fd);
+        setenv("LMUX_TEST_OPERATOR_FD", fd, 1);
+        (void)fcntl(child_fd, F_SETFD, 0);
+        execl("build/host/lmuxd-operator-test", "lmuxd-operator-test",
+              "--role", "host", "--outer", "--carrier-connect", carrier,
+              "--control", control, "--structured-control", structured,
+              "--pty", pty1, "--file", file1, (char *)NULL);
         _exit(127);
     }
     return pid;
@@ -7403,15 +7506,21 @@ static int wait_path_absent(const char *path, int timeout_ms)
 static int make_file(const char *path, size_t len)
 {
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
-    size_t i;
+    size_t pos = 0;
+    unsigned char buf[4096];
     if (fd < 0)
         return -1;
-    for (i = 0; i < len; i++) {
-        unsigned char b = (unsigned char)(i * 31u + (i >> 7));
-        if (write(fd, &b, 1) != 1) {
+    while (pos < len) {
+        size_t n = len - pos;
+        if (n > sizeof(buf))
+            n = sizeof(buf);
+        for (size_t i = 0; i < n; i++)
+            buf[i] = (unsigned char)((pos + i) * 31u + ((pos + i) >> 7));
+        if (write_all(fd, buf, n) < 0) {
             close(fd);
             return -1;
         }
+        pos += n;
     }
     close(fd);
     return 0;
@@ -10838,7 +10947,7 @@ static int rpc_unix_hc2_isolation_test(void)
 
     where = "persistent HC2 owner";
     hc2 = hc2_connect_hello_retry(structured, 5000);
-    if (hc2 < 0 || hc2_second_client_rejected(structured) < 0 ||
+    if (hc2 < 0 || hc2_second_client_status_only(structured, hc2) < 0 ||
         hc2_status_roundtrip(hc2, 100) < 0)
         goto out;
 
@@ -10931,6 +11040,927 @@ out:
     return rc;
 }
 
+/* Real-process Multi-HC2 M2.1/M2.2 regression, not an ownership/lease test. */
+static int structured_multi_client_test(int transport_only)
+{
+    char dir[] = "/tmp/lmux-hc2-multi-XXXXXX";
+    char carrier[160], control[160], structured[160], console[160], file_sock[160];
+    char src[160], dst[160], marker[160], command[400];
+    char pty_arg[360], file_arg[240], out[32768];
+    pid_t sup = -1, host = -1, worker = -1;
+    int a = -1, b = -1, c = -1, slow = -1, legacy = -1, extra[6];
+    int stopped = 0, rc = 1;
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD], frames[24 * 1024];
+    uint16_t type = 0;
+    uint64_t req = 0, ref = 0, op = 0;
+    uint32_t len = 0;
+    long long deadline;
+    const char *where = "setup";
+    const char *argv[] = {"/bin/sh", "-c", command};
+    for (unsigned i = 0; i < 6; i++)
+        extra[i] = -1;
+    if (!mkdtemp(dir))
+        return 1;
+    snprintf(carrier, sizeof(carrier), "%s/carrier.sock", dir);
+    snprintf(control, sizeof(control), "%s/control.sock", dir);
+    snprintf(structured, sizeof(structured), "%s/control-v2.sock", dir);
+    snprintf(console, sizeof(console), "%s/console.sock", dir);
+    snprintf(file_sock, sizeof(file_sock), "%s/file.sock", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    snprintf(dst, sizeof(dst), "%s/dst", dir);
+    snprintf(marker, sizeof(marker), "%s/marker", dir);
+    snprintf(pty_arg, sizeof(pty_arg), "console1:%s:/bin/sh", console);
+    snprintf(file_arg, sizeof(file_arg), "files:%s", file_sock);
+    sup = spawn_supervisor_with_storage(carrier, NULL);
+    if (sup <= 0 || (worker = wait_child_pid(sup, -1, 10000)) <= 0)
+        goto out;
+    host = spawn_host_structured(carrier, control, structured, pty_arg, file_arg);
+    if (host <= 0 ||
+        wait_ready_layers(control, 1, 15000, out, sizeof(out)) < 0 ||
+        wait_exec_service_ready(control, 15000, out, sizeof(out)) < 0)
+        goto out;
+    where = "A/B hello and duplicate request ids";
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_second_client_status_only(structured, a) < 0)
+        goto out;
+    b = hc2_connect_hello(structured);
+    if (b < 0 || hc2_status_roundtrip(b, 10) < 0)
+        goto out;
+
+    where = "eight connections and bounded ninth admission";
+    for (unsigned i = 0; i < 6; i++) {
+        extra[i] = hc2_connect_hello(structured);
+        if (extra[i] < 0)
+            goto out;
+    }
+    c = wait_connect(structured, 1000);
+    if (c < 0 || wait_for_eof(c, 3000) < 0)
+        goto out;
+    close(c);
+    c = -1;
+    for (unsigned i = 0; i < 6; i++) {
+        close(extra[i]);
+        extra[i] = -1;
+    }
+    if (hc2_status_roundtrip(a, 11) < 0 ||
+        hc2_status_roundtrip(b, 11) < 0)
+        goto out;
+
+    where = "slow read-only client fills bounded TX; B continues";
+    slow = hc2_connect_hello(structured);
+    if (slow < 0)
+        goto out;
+    {
+        int small = 4096;
+        size_t off = 0;
+        (void)setsockopt(slow, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+        for (unsigned i = 0; i < 1024; i++)
+            if (hc2_build_frame(frames + i * 24, 24,
+                                LMUX_HC2_STATUS_DETAIL_REQUEST, 10000 + i,
+                                NULL, 0) != 24)
+                goto out;
+        /* Nonblocking producer with a fixed byte budget, not retries/sleeps
+         * waiting for the slow client. EPIPE means fail-closed admission. */
+        while (off < sizeof(frames)) {
+            ssize_t n = send(slow, frames + off, sizeof(frames) - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        if (hc2_status_roundtrip(b, 12) < 0)
+            goto out;
+        /* Drain only now: the bounded overflow must terminate this client,
+         * not silently leave missing replies on a live connection. */
+        int rd = HC2_READ_OK;
+        for (unsigned i = 0; i < 1025 && rd == HC2_READ_OK; i++)
+            rd = hc2_read_frame(slow, &type, &req, p, &len, 3000);
+        if (rd != HC2_READ_EOF && rd != HC2_READ_IO)
+            goto out;
+    }
+    close(slow);
+    slow = -1;
+    if (hc2_status_roundtrip(a, 13) < 0 || hc2_status_roundtrip(b, 13) < 0)
+        goto out;
+    if (transport_only) {
+        rc = 0;
+        goto out;
+    }
+
+    /* Warm up private EXEC INFO using the existing readiness helper. */
+    where = "EXEC readiness";
+    strcpy(command, "printf READY");
+    if (hc2_exec_start_ready(a, 20, "", argv, 3) < 0)
+        goto out;
+    do {
+        if (hc2_read_frame(a, &type, &req, p, &len, 7000) < 0)
+            goto out;
+    } while (type != LMUX_HC2_EXEC_STATE || len < 32 ||
+             p[16] != V2_EXEC_STATUS_DONE);
+
+    where = "delayed START reply while B uses the same id";
+    if (kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    strcpy(command, "printf PRIVATE; printf ERR >&2; exec /bin/cat");
+    if (hc2_exec_start(a, 30, "", argv, 3) < 0 ||
+        hc2_status_roundtrip(a, 31) < 0 ||
+        hc2_status_roundtrip(b, 30) < 0)
+        goto out;
+    /* Hold a partial legacy status command across structured completion.
+     * exec_finish_simple must not close this unrelated local connection. */
+    legacy = wait_connect(control, 1000);
+    if (legacy < 0 || write_all(legacy, "STA", 3) < 0 ||
+        hc2_status_roundtrip(b, 31) < 0 || kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    ref = 0;
+    {
+        int stdout_seen = 0, stderr_seen = 0;
+        while (!ref || stdout_seen < 7 || stderr_seen < 3) {
+            if (hc2_read_frame(a, &type, &req, p, &len, 7000) < 0)
+                goto out;
+            if (type == LMUX_HC2_EXEC_STARTED && req == 30 && len >= 32)
+                ref = hc2_test_get_u64(p);
+            else if (type == LMUX_HC2_EXEC_STDOUT && len >= 8)
+                stdout_seen += (int)len - 8;
+            else if (type == LMUX_HC2_EXEC_STDERR && len >= 8)
+                stderr_seen += (int)len - 8;
+            else if (type == LMUX_HC2_ERROR)
+                goto out;
+        }
+        if (!ref || stdout_seen != 7 || stderr_seen != 3 ||
+            hc2_status_roundtrip(b, 32) < 0)
+            goto out;
+    }
+    where = "legacy partial STATUS survives structured completion";
+    if (write_all(legacy, "TUS\n", 4) < 0 ||
+        read_until(legacy, "connection: ESTABLISHED", out, sizeof(out), 3000) < 0)
+        goto out;
+    close(legacy);
+    legacy = -1;
+    where = "B cannot SIGNAL foreign ref or START a process";
+    hc2_test_put_u64(p, ref);
+    p[8] = LMUX_HC2_SIG_KILL;
+    snprintf(command, sizeof(command), "printf BAD > %s", marker);
+    if (hc2_send_frame(b, LMUX_HC2_EXEC_SIGNAL, 33, p, 9) < 0 ||
+        hc2_expect_error(b, 33, LMUX_HC2_E_BUSY) < 0 ||
+        hc2_exec_start(b, 34, "", argv, 3) < 0 ||
+        hc2_expect_error(b, 34, LMUX_HC2_E_BUSY) < 0 ||
+        path_exists_now(marker))
+        goto out;
+    where = "foreign SIGNAL had no side effect on live EXEC";
+    hc2_test_put_u64(p, ref);
+    memcpy(p + 8, "PING", 4);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_DATA, 35, p, 12) < 0 ||
+        hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_CLOSE, 36, p, 8) < 0)
+        goto out;
+    {
+        int acks = 0, echoed = 0, done = 0;
+        while (acks != 3 || !done) {
+            if (hc2_read_frame(a, &type, &req, p, &len, 7000) < 0)
+                goto out;
+            if (type == LMUX_HC2_ERROR && len >= 4 &&
+                lmux_get_le32(p) == LMUX_HC2_OK && (req == 35 || req == 36))
+                acks |= req == 35 ? 1 : 2;
+            else if (type == LMUX_HC2_EXEC_STDOUT && len >= 8) {
+                if (len - 8 > 4u - (unsigned)echoed ||
+                    memcmp(p + 8, "PING" + echoed, len - 8) != 0)
+                    goto out;
+                echoed += (int)len - 8;
+            } else if (type == LMUX_HC2_EXEC_STATE && len >= 32 &&
+                       p[16] == V2_EXEC_STATUS_DONE)
+                done = 1;
+            else if (type == LMUX_HC2_ERROR)
+                goto out;
+        }
+        if (echoed != 4 || hc2_status_roundtrip(b, 37) < 0)
+            goto out;
+    }
+
+    where = "disconnect during deferred START, slot/fd reuse";
+    if (kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    snprintf(command, sizeof(command), "printf ALIVE > %s; printf OLD", marker);
+    if (hc2_exec_start(a, 40, "", argv, 3) < 0 ||
+        hc2_status_roundtrip(a, 41) < 0 ||
+        hc2_send_frame(b, LMUX_HC2_STATUS_REQUEST, 41, NULL, 0) < 0)
+        goto out;
+    close(a);
+    a = -1;
+    /* Drain B's already-outstanding reply after A disconnect, before reusing
+     * the vacant first client slot. No sleep/fd-number assumptions. */
+    if (hc2_read_frame(b, &type, &req, p, &len, 3000) < 0 ||
+        type != LMUX_HC2_STATUS_REPLY || req != 41)
+        goto out;
+    c = hc2_connect_hello(structured);
+    if (c < 0 || hc2_status_roundtrip(c, 40) < 0 ||
+        hc2_status_roundtrip(b, 40) < 0 ||
+        kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    deadline = now_ms() + 7000;
+    do {
+        if (hc2_status_roundtrip(b, 42) < 0 ||
+            hc2_status_roundtrip(c, 42) < 0 ||
+            read_status(control, out, sizeof(out)) < 0)
+            goto out;
+        if (path_exists_now(marker) &&
+            strstr(out, "structured_exec_control: active=no") &&
+            strstr(out, "operator: state=0 "))
+            break;
+    } while (now_ms() < deadline);
+    if (!path_exists_now(marker) ||
+        !strstr(out, "structured_exec_control: active=no") ||
+        !strstr(out, "operator: state=0 "))
+        goto out;
+    /* Neither the old EXEC ref nor the numeric slot gives C ownership. */
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(c, LMUX_HC2_EXEC_ATTACH, 43, p, 8) < 0 ||
+        hc2_expect_error(c, 43, LMUX_HC2_E_NOT_FOUND) < 0)
+        goto out;
+
+    where = "FILE survives disconnect without notifications to reused slot";
+    if (make_file(src, 1024 * 1024) < 0 || kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    if (hc2_file_start(c, LMUX_HC2_FILE_PUT_START, 50, src, dst) < 0 ||
+        hc2_read_frame(c, &type, &req, p, &len, 3000) < 0 ||
+        type != LMUX_HC2_FILE_STARTED || req != 50 || len < 24)
+        goto out;
+    op = hc2_test_get_u64(p);
+    close(c);
+    c = -1;
+    if (hc2_status_roundtrip(b, 50) < 0)
+        goto out;
+    c = hc2_connect_hello(structured);
+    if (c < 0 || hc2_status_roundtrip(b, 51) < 0)
+        goto out;
+    hc2_test_put_u64(p, op);
+    if (hc2_send_frame(c, LMUX_HC2_FILE_CANCEL, 52, p, 8) < 0 ||
+        hc2_expect_error(c, 52, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    deadline = now_ms() + 10000;
+    do {
+        if (hc2_status_roundtrip(b, 53) < 0 || hc2_status_roundtrip(c, 53) < 0)
+            goto out;
+        if (path_exists_now(dst) && files_equal(src, dst) == 0)
+            break;
+    } while (now_ms() < deadline);
+    if (files_equal(src, dst) < 0 || hc2_status_roundtrip(c, 54) < 0)
+        goto out;
+    rc = 0;
+out:
+    if (rc)
+        fprintf(stderr, "structured_multi_client where=%s type=%u req=%llu len=%u\n",
+                where, type, (unsigned long long)req, len);
+    if (stopped) kill(worker, SIGCONT);
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    if (c >= 0) close(c);
+    if (slow >= 0) close(slow);
+    if (legacy >= 0) close(legacy);
+    for (unsigned i = 0; i < 6; i++)
+        if (extra[i] >= 0) close(extra[i]);
+    stop_pid(host);
+    stop_pid(sup);
+    unlink(carrier); unlink(control); unlink(structured); unlink(console);
+    unlink(file_sock); unlink(src); unlink(dst); unlink(marker);
+    rmdir(dir);
+    return rc;
+}
+
+static int hc2_session_request(int fd, uint16_t type, uint64_t id, uint8_t credential[56])
+{
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD];
+    uint16_t reply = 0;
+    uint64_t req = 0;
+    uint32_t len = 0;
+    if (hc2_send_frame(fd, type, id,
+                       type == LMUX_HC2_SESSION_RESUME ? credential : NULL,
+                       type == LMUX_HC2_SESSION_RESUME ? 56 : 0) < 0)
+        return -1;
+    int rd = hc2_read_frame(fd, &reply, &req, p, &len, 3000);
+    if (rd < 0 || req != id) {
+        fprintf(stderr, "session read type=%u rd=%d reply=%u req=%llu expected=%llu\n",
+                type, rd, reply, (unsigned long long)req, (unsigned long long)id);
+        return -1;
+    }
+    if (type == LMUX_HC2_SESSION_CLOSE && reply == LMUX_HC2_SESSION_CLOSED && !len)
+        return 0;
+    if (type == LMUX_HC2_SESSION_CLOSE || reply != LMUX_HC2_SESSION_READY || len != 56) {
+        fprintf(stderr, "session request type=%u reply=%u req=%llu code=%u len=%u\n",
+                type, reply, (unsigned long long)req,
+                reply == LMUX_HC2_ERROR && len >= 4 ? lmux_get_le32(p) : 0, len);
+        return -1;
+    }
+    memcpy(credential, p, 56);
+    return 0;
+}
+
+static int hc2_wait_reply(int fd, uint64_t want, uint16_t *type,
+                           uint8_t *p, uint32_t *len)
+{
+    uint64_t req;
+    for (unsigned i = 0; i < 256; i++) {
+        if (hc2_read_frame(fd, type, &req, p, len, 7000) < 0)
+            return -1;
+        if (req)
+            return req == want ? 0 : -1;
+    }
+    return -1;
+}
+
+static uint64_t operator_test_req = 900000000;
+
+static int hc2_test_operator(int fd, uint16_t operation, uint64_t generation, uint8_t state[48])
+{
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD];
+    uint16_t type;
+    uint32_t len;
+    uint64_t req = ++operator_test_req;
+    hc2_test_put_u64(p, generation);
+    if (hc2_send_frame(fd, operation, req, p,
+                       operation == LMUX_HC2_OPERATOR_RELEASE ? 8 : 0) < 0 ||
+        hc2_wait_reply(fd, req, &type, p, &len) < 0 ||
+        type != LMUX_HC2_OPERATOR_STATE || len != 48 || lmux_get_le16(p) != 1)
+        return -1;
+    memcpy(state, p, 48);
+    if (operation == LMUX_HC2_OPERATOR_ACQUIRE || hc2_test_get_u64(p + 16))
+        hc2_test_authority(fd, hc2_test_get_u64(p + 16));
+    return 0;
+}
+
+static int hc2_test_acquire_owner(int fd)
+{
+    uint8_t state[48];
+    if (hc2_test_operator(fd, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0)
+        return -1;
+    long long end = now_ms() + 3000;
+    while (!hc2_test_get_u64(state + 16) && now_ms() < end)
+        if (hc2_test_operator(fd, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0)
+            return -1;
+    return hc2_test_get_u64(state + 16) ? 0 : -1;
+}
+
+static int hc2_test_command(int channel, int observer, char command, char expected)
+{
+    if (write_all(channel, &command, 1) < 0 ||
+        hc2_status_roundtrip(observer, ++operator_test_req) < 0)
+        return -1;
+    struct pollfd pfd = {channel, POLLIN, 0};
+    char note;
+    return poll(&pfd, 1, 3000) == 1 && read(channel, &note, 1) == 1 &&
+        note == expected ? 0 : -1;
+}
+
+static int hc2_test_release(int fd)
+{
+    uint8_t s[48];
+    long long end = now_ms() + 5000;
+    do {
+        if (hc2_test_operator(fd, LMUX_HC2_OPERATOR_STATUS, 0, s) < 0 ||
+            !hc2_test_get_u64(s + 16))
+            return -1;
+        if (!(lmux_get_le32(s + 4) & ~LMUX_HC2_BLOCK_GUARD))
+            return hc2_test_operator(fd, LMUX_HC2_OPERATOR_RELEASE,
+                                     hc2_test_get_u64(s + 16), s);
+    } while (now_ms() < end);
+    return -1;
+}
+
+static int hc2_test_exec_done(int fd, uint64_t ref)
+{
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD];
+    uint16_t type;
+    uint64_t req;
+    uint32_t len;
+    long long end = now_ms() + 7000;
+    while (now_ms() < end) {
+        if (hc2_read_frame(fd, &type, &req, p, &len, (int)(end - now_ms())) < 0)
+            return -1;
+        if (type == LMUX_HC2_EXEC_STATE && len >= 32 &&
+            hc2_test_get_u64(p) == ref && p[16] == V2_EXEC_STATUS_DONE)
+            return 0;
+        if ((type == LMUX_HC2_EXEC_STDOUT || type == LMUX_HC2_EXEC_STDERR) && len > 8)
+            return -1;
+        if (type == LMUX_HC2_EXEC_LOST ||
+            (type == LMUX_HC2_ERROR && len >= 4 &&
+             lmux_get_le32(p) != LMUX_HC2_OK && lmux_get_le32(p) != LMUX_HC2_E_BUSY))
+            return -1;
+    }
+    return -1;
+}
+
+static int hc2_test_kill(int fd, uint64_t ref, uint64_t req)
+{
+    uint8_t p[9];
+    hc2_test_put_u64(p, ref); p[8] = LMUX_HC2_SIG_TERM;
+    return hc2_send_frame(fd, LMUX_HC2_EXEC_SIGNAL, req, p, sizeof(p)) < 0 ?
+        -1 : hc2_test_exec_done(fd, ref);
+}
+
+/* Each probe opens its socket AFTER setting real/effective/saved credentials.
+ * The daemon obtains actual kernel SO_PEERCRED; no injected credential fields.
+ * The child deliberately knows the complete valid resume credential. */
+static int hc2_peercred_probe(const char *path, int owner, int observer,
+                               const uint8_t credential[56], uid_t uid, gid_t gid,
+                               uint32_t expected)
+{
+    pid_t child = fork();
+    if (child < 0)
+        return -1;
+    if (child == 0) {
+        uint8_t copy[56];
+        int fd, ok;
+        if (owner >= 0) close(owner);
+        if (observer >= 0) close(observer);
+        if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 ||
+            setresuid(uid, uid, uid) < 0 ||
+            getuid() != uid || geteuid() != uid ||
+            getgid() != gid || getegid() != gid)
+            _exit(2);
+        fd = hc2_connect_hello(path);
+        if (fd < 0)
+            _exit(3);
+        memcpy(copy, credential, sizeof(copy));
+        if (expected == LMUX_HC2_OK) {
+            ok = hc2_session_request(fd, LMUX_HC2_SESSION_RESUME, 105, copy) == 0 &&
+                memcmp(copy, credential, sizeof(copy)) == 0;
+        } else {
+            ok = hc2_send_frame(fd, LMUX_HC2_SESSION_RESUME, 105,
+                                copy, sizeof(copy)) == 0 &&
+                hc2_expect_error(fd, 105, expected) == 0;
+        }
+        close(fd);
+        _exit(ok ? 0 : 4);
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        fprintf(stderr, "HC2 peercred probe FAIL uid=%lu gid=%lu expected=%u\n",
+                (unsigned long)uid, (unsigned long)gid, expected);
+        return -1;
+    }
+    return 0;
+}
+
+static int hc2_peercred_acceptance(const char *dir, const char *path,
+                                    int *owner, int observer, uint8_t credential[56])
+{
+    uid_t uid = geteuid();
+    gid_t gid = getegid();
+    uid_t other_uid = uid == 65534 ? 65533 : 65534;
+    gid_t other_gid = gid == 65534 ? 65533 : 65534;
+    uint8_t bad[56], original[56];
+    memcpy(original, credential, sizeof(original));
+    memcpy(bad, credential, sizeof(bad));
+    bad[24] ^= 0x80;
+    /* Permit traversal only in this test's private directory, not /run/lmux
+     * or any production path. Socket mode remains the production 0777. */
+    if (chmod(dir, 0755) < 0)
+        return -1;
+    fprintf(stderr, "HC2 peercred context: parent uid=%lu gid=%lu; fresh forked Unix peers\n",
+            (unsigned long)uid, (unsigned long)gid);
+    for (unsigned test = 0; test < 3; test++) {
+        uid_t peer_uid = test == 1 ? other_uid : uid;
+        gid_t peer_gid = test == 2 ? other_gid : gid;
+        const uint8_t *secret = test == 0 ? bad : original;
+        const char *name = test == 0 ? "wrong credential" :
+            (test == 1 ? "UID-only mismatch" : "GID-only mismatch");
+        /* First deny while attached: the owner's socket must remain live and
+         * a second correctly authenticated attachment must still see BUSY. */
+        if (hc2_peercred_probe(path, *owner, observer, secret, peer_uid, peer_gid,
+                               LMUX_HC2_E_UNAUTHORIZED) < 0 ||
+            hc2_status_roundtrip(*owner, 106) < 0 ||
+            hc2_peercred_probe(path, *owner, observer, original, uid, gid,
+                               LMUX_HC2_E_BUSY) < 0)
+            return -1;
+        close(*owner);
+        *owner = -1;
+        if (hc2_status_roundtrip(observer, 107) < 0)
+            return -1; /* event-loop barrier for the old connection's EOF */
+        /* Repeat while detached: a denial must not claim or corrupt ownership.
+         * A separate process with the ORIGINAL UID/GID must then resume. */
+        if (hc2_peercred_probe(path, *owner, observer, secret, peer_uid, peer_gid,
+                               LMUX_HC2_E_UNAUTHORIZED) < 0 ||
+            hc2_peercred_probe(path, *owner, observer, original, uid, gid,
+                               LMUX_HC2_OK) < 0 ||
+            hc2_status_roundtrip(observer, 108) < 0)
+            return -1;
+        *owner = hc2_connect_hello(path);
+        if (*owner < 0 ||
+            hc2_session_request(*owner, LMUX_HC2_SESSION_RESUME, 109, credential) < 0 ||
+            memcmp(credential, original, sizeof(original)) != 0 ||
+            hc2_status_roundtrip(*owner, 110) < 0)
+            return -1;
+        fprintf(stderr, "HC2 peercred PASS: %s rejected attached/detached; "
+                "attachment intact; original UID/GID resumes\n", name);
+    }
+    return 0;
+}
+
+static int structured_session_test(int identity_only)
+{
+    char dir[] = "/tmp/lmux-hc2-session-XXXXXX";
+    char carrier[160], control[160], structured[160], console[160], file_sock[160];
+    char pty_arg[360], file_arg[240], out[32768];
+    char src[160], dst[160], marker[160], lost_marker[160], command[400];
+    pid_t sup = -1, host = -1, worker = -1;
+    int a = -1, b = -1, c = -1, rc = 1;
+    int commands[2] = {-1, -1};
+    uint8_t sa[56], sb[56], bad[56], pool[14][56];
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD];
+    uint16_t type = 0;
+    uint32_t len = 0;
+    uint64_t ref = 0, op = 0, req = 0;
+    int stopped = 0;
+    const char *argv[] = {"/bin/sh", "-c", command};
+    const char *where = "setup";
+    if (!mkdtemp(dir))
+        return 1;
+    snprintf(carrier, sizeof(carrier), "%s/carrier.sock", dir);
+    snprintf(control, sizeof(control), "%s/control.sock", dir);
+    snprintf(structured, sizeof(structured), "%s/control-v2.sock", dir);
+    snprintf(console, sizeof(console), "%s/console.sock", dir);
+    snprintf(file_sock, sizeof(file_sock), "%s/file.sock", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    snprintf(dst, sizeof(dst), "%s/dst", dir);
+    snprintf(marker, sizeof(marker), "%s/once", dir);
+    snprintf(lost_marker, sizeof(lost_marker), "%s/lost-start-once", dir);
+    snprintf(pty_arg, sizeof(pty_arg), "console1:%s:/bin/sh", console);
+    snprintf(file_arg, sizeof(file_arg), "files:%s", file_sock);
+    sup = spawn_supervisor_with_storage(carrier, NULL);
+    if (sup <= 0 || (worker = wait_child_pid(sup, -1, 10000)) <= 0)
+        goto out;
+    if (identity_only)
+        host = spawn_host_structured(carrier, control, structured, pty_arg, file_arg);
+    else {
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, commands) < 0) goto out;
+        host = spawn_host_operator(carrier, control, structured, pty_arg, file_arg,
+                                  commands[1], commands[0]);
+        close(commands[1]); commands[1] = -1;
+    }
+    if (host <= 0 ||
+        wait_ready_layers(control, 1, 15000, out, sizeof(out)) < 0 ||
+        wait_exec_service_ready(control, 15000, out, sizeof(out)) < 0)
+        goto out;
+    where = "open A; bad secret and simultaneous attachment denied";
+    a = hc2_connect_hello(structured);
+    b = hc2_connect_hello(structured);
+    if (a < 0 || b < 0 || hc2_session_request(a, LMUX_HC2_SESSION_OPEN, 100, sa) < 0)
+        goto out;
+    memcpy(bad, sa, sizeof(bad));
+    bad[24] ^= 0x80;
+    if (hc2_send_frame(b, LMUX_HC2_SESSION_RESUME, 101, bad, sizeof(bad)) < 0 ||
+        hc2_expect_error(b, 101, LMUX_HC2_E_UNAUTHORIZED) < 0 ||
+        hc2_send_frame(b, LMUX_HC2_SESSION_RESUME, 102, sa, sizeof(sa)) < 0 ||
+        hc2_expect_error(b, 102, LMUX_HC2_E_BUSY) < 0 ||
+        hc2_session_request(b, LMUX_HC2_SESSION_OPEN, 103, sb) < 0)
+        goto out;
+    where = "SO_PEERCRED UID/GID authorization and denial isolation";
+    if (geteuid() == 0) {
+        if (hc2_peercred_acceptance(dir, structured, &a, b, sa) < 0)
+            goto out;
+    } else {
+        fprintf(stderr, "HC2 cross-UID/GID process checks SKIP: requires setuid/setgid; "
+                "this run is NOT full M2.3 acceptance\n");
+    }
+    where = "detach/resume into reused connection slot";
+    close(a);
+    a = -1;
+    if (hc2_status_roundtrip(b, 104) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 100, sa) < 0 ||
+        hc2_status_roundtrip(a, 104) < 0)
+        goto out;
+    if (!identity_only) {
+        where = "owned live EXEC pins its logical session";
+        snprintf(command, sizeof(command), "printf X >> %s; exec /bin/cat", marker);
+        if (make_file(src, 1024 * 1024) < 0 ||
+            hc2_exec_start_ready_ref(a, 300, "", argv, 3, &ref) < 0 || !ref ||
+            hc2_send_frame(a, LMUX_HC2_SESSION_CLOSE, 301, NULL, 0) < 0 ||
+            hc2_wait_reply(a, 301, &type, p, &len) < 0 ||
+             type != LMUX_HC2_ERROR || len < 4 || lmux_get_le32(p) != LMUX_HC2_E_BUSY)
+            goto out;
+        /* This controlled cat fixture has explicitly known noncritical context.
+         * Exercise ownership independently of lease; defaults remain unknown. */
+        if (hc2_test_command(commands[0], b, 'C', 'c') < 0)
+            goto out;
+    }
+    where = "bounded registry preserves detached identities";
+    for (unsigned i = 0; i < 14; i++) {
+        c = hc2_connect_hello(structured);
+        if (c < 0 || hc2_session_request(c, LMUX_HC2_SESSION_OPEN, 200 + i, pool[i]) < 0)
+            goto out;
+        close(c);
+        c = -1;
+        if (hc2_status_roundtrip(b, 220 + i) < 0)
+            goto out;
+    }
+    c = hc2_connect_hello(structured);
+    if (c < 0 || hc2_send_frame(c, LMUX_HC2_SESSION_OPEN, 240, NULL, 0) < 0 ||
+        hc2_expect_error(c, 240, LMUX_HC2_E_RESOURCE_LIMIT) < 0)
+        goto out;
+    close(c);
+    c = -1;
+    where = "authenticated close GC frees registry slots";
+    for (unsigned i = 0; i < 14; i++) {
+        c = hc2_connect_hello(structured);
+        if (c < 0 || hc2_session_request(c, LMUX_HC2_SESSION_RESUME, 250, pool[i]) < 0 ||
+            hc2_session_request(c, LMUX_HC2_SESSION_CLOSE, 251, pool[i]) < 0)
+            goto out;
+        close(c);
+        c = -1;
+    }
+    c = hc2_connect_hello(structured);
+    if (c < 0 || hc2_session_request(c, LMUX_HC2_SESSION_OPEN, 260, bad) < 0 ||
+        hc2_session_request(c, LMUX_HC2_SESSION_CLOSE, 261, bad) < 0)
+        goto out;
+    close(c);
+    c = -1;
+    if (identity_only) {
+        rc = 0;
+        goto out;
+    }
+    where = "detach owner A; B controller cannot access foreign EXEC";
+    close(a);
+    a = -1;
+    if (hc2_status_roundtrip(b, 310) < 0)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    p[8] = LMUX_HC2_SIG_KILL;
+    if (hc2_send_frame(b, LMUX_HC2_EXEC_SIGNAL, 311, p, 9) < 0 ||
+        hc2_expect_error(b, 311, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        hc2_send_frame(b, LMUX_HC2_EXEC_ATTACH, 312, p, 8) < 0 ||
+        hc2_expect_error(b, 312, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        hc2_send_frame(b, LMUX_HC2_EXEC_RELEASE, 313, p, 8) < 0 ||
+        hc2_expect_error(b, 313, LMUX_HC2_E_NOT_FOUND) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 314, sa) < 0)
+        goto out;
+    where = "resumed owner observes but cannot recover transferred authority";
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STATUS, 315, p, 8) < 0 ||
+        hc2_wait_reply(a, 315, &type, p, &len) < 0 ||
+        type != LMUX_HC2_EXEC_STATE || len < 32 || p[16] != V2_EXEC_STATUS_RUNNING)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_CLOSE, 316, p, 8) < 0 ||
+        hc2_wait_reply(a, 316, &type, p, &len) < 0 ||
+        type != LMUX_HC2_ERROR || len < 4 || lmux_get_le32(p) != LMUX_HC2_E_FENCED)
+        goto out;
+    close(b);
+    b = -1;
+    /* No new START: process is still the original cat. */
+    where = "delayed reply never crosses resumed request namespace";
+    if (kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STATUS, 700, p, 8) < 0 ||
+        hc2_send_frame(a, LMUX_HC2_STATUS_DETAIL_REQUEST, 701, NULL, 0) < 0 ||
+        hc2_wait_reply(a, 701, &type, p, &len) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY)
+        goto out;
+    close(a);
+    a = -1;
+    b = hc2_connect_hello(structured);
+    if (b < 0 || hc2_session_request(b, LMUX_HC2_SESSION_RESUME, 317, sb) < 0 ||
+        hc2_status_roundtrip(b, 318) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 319, sa) < 0 ||
+        hc2_send_frame(a, LMUX_HC2_STATUS_DETAIL_REQUEST, 700, NULL, 0) < 0 ||
+        hc2_wait_reply(a, 700, &type, p, &len) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY || kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    if (hc2_status_roundtrip(b, 320) < 0)
+        goto out;
+    close(b);
+    b = -1;
+    where = "resumed stdin control without duplicate START or foreign SIGNAL effects";
+    if (hc2_test_acquire_owner(a) < 0) goto out;
+    if (hc2_send_frame(a, LMUX_HC2_STATUS_DETAIL_REQUEST, 322, NULL, 0) < 0 ||
+        hc2_wait_reply(a, 322, &type, p, &len) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    memcpy(p + 8, "PING", 4);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_DATA, 321, p, 12) < 0)
+        goto out;
+    {
+        int ack = 0, echoed = 0;
+        while (!ack || echoed != 4) {
+            if (hc2_read_frame(a, &type, &req, p, &len, 7000) < 0)
+                goto out;
+            if (req == 321 && type == LMUX_HC2_ERROR && len >= 4 &&
+                lmux_get_le32(p) == LMUX_HC2_OK)
+                ack = 1;
+            else if (!req && type == LMUX_HC2_EXEC_STDOUT && len >= 8) {
+                if (len - 8 > 4u - (unsigned)echoed ||
+                    memcmp(p + 8, "PING" + echoed, len - 8))
+                    goto out;
+                echoed += (int)len - 8;
+            } else if (req)
+                goto out; /* includes the old connection's delayed id 700 */
+        }
+        struct stat st;
+        if (stat(marker, &st) < 0 || st.st_size != 1)
+            goto out;
+    }
+    where = "EXEC START accepted but reply lost, never replayed to resumed namespace";
+    b = hc2_connect_hello(structured);
+    if (b < 0 || hc2_session_request(b, LMUX_HC2_SESSION_RESUME, 890, sb) < 0)
+        goto out;
+    snprintf(command, sizeof(command), "printf X >> %s", lost_marker);
+    if (hc2_exec_start(a, 900, "", argv, 3) < 0 ||
+        hc2_status_roundtrip(b, 891) < 0 || wait_marker(lost_marker, 7000) < 0)
+        goto out;
+    close(a); /* never read STARTED or learn this operation's numeric ref */
+    a = -1;
+    if (hc2_status_roundtrip(b, 892) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 893, sa) < 0 ||
+        hc2_send_frame(a, LMUX_HC2_STATUS_DETAIL_REQUEST, 900, NULL, 0) < 0 ||
+        hc2_wait_reply(a, 900, &type, p, &len) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY)
+        goto out;
+    close(b);
+    b = -1;
+    where = "FILE START reply lost, transfer survives detached owner";
+    if (hc2_test_acquire_owner(a) < 0 ||
+        hc2_test_command(commands[0], a, 'C', 'c') < 0)
+        goto out;
+    if (kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    if (hc2_file_start_idempotent(a, LMUX_HC2_FILE_PUT_START_IDEMPOTENT,
+                                  800, "ns", "token", src, dst) < 0 ||
+        hc2_send_frame(a, LMUX_HC2_STATUS_REQUEST, 801, NULL, 0) < 0)
+        goto out;
+    /* Deliberately discard the START response, retaining no operation id. */
+    do {
+        if (hc2_read_frame(a, &type, &req, p, &len, 3000) < 0)
+            goto out;
+    } while (type != LMUX_HC2_STATUS_REPLY || req != 801);
+    close(a);
+    a = -1;
+    b = hc2_connect_hello(structured);
+    if (b < 0 || hc2_session_request(b, LMUX_HC2_SESSION_RESUME, 802, sb) < 0 ||
+        hc2_test_acquire_owner(b) < 0 ||
+        hc2_status_roundtrip(b, 803) < 0 ||
+        hc2_file_status_token(b, 804, "ns", "token") < 0 ||
+        hc2_expect_error(b, 804, LMUX_HC2_E_NOT_FOUND) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 805, sa) < 0 ||
+        hc2_file_status_token(a, 806, "ns", "token") < 0 ||
+        hc2_wait_reply(a, 806, &type, p, &len) < 0 ||
+        type != LMUX_HC2_FILE_STATE || len < 96 || p[53] != LMUX_HC2_FILE_RUNNING)
+        goto out;
+    op = hc2_test_get_u64(p);
+    hc2_test_put_u64(p, op);
+    if (hc2_send_frame(b, LMUX_HC2_FILE_CANCEL, 807, p, 8) < 0 ||
+        hc2_expect_error(b, 807, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        hc2_send_frame(a, LMUX_HC2_FILE_CANCEL, 808, p, 8) < 0 ||
+        hc2_wait_reply(a, 808, &type, p, &len) < 0 ||
+        type != LMUX_HC2_ERROR || len < 4 || lmux_get_le32(p) != LMUX_HC2_E_FENCED)
+        goto out;
+    close(b);
+    b = -1;
+    where = "same-owner token deduplication and conflict after resume";
+    if (hc2_test_acquire_owner(a) < 0) goto out;
+    if (hc2_send_frame(a, LMUX_HC2_STATUS_DETAIL_REQUEST, 812, NULL, 0) < 0 ||
+        hc2_wait_reply(a, 812, &type, p, &len) < 0 ||
+        type != LMUX_HC2_STATUS_DETAIL_REPLY)
+        goto out;
+    if (hc2_file_start_idempotent(a, LMUX_HC2_FILE_PUT_START_IDEMPOTENT,
+                                  809, "ns", "token", src, dst) < 0 ||
+        hc2_wait_reply(a, 809, &type, p, &len) < 0 ||
+        type != LMUX_HC2_FILE_STATE || len < 96 || hc2_test_get_u64(p) != op ||
+        hc2_file_start_idempotent(a, LMUX_HC2_FILE_PUT_START_IDEMPOTENT,
+                                  810, "ns", "token", src, marker) < 0 ||
+        hc2_wait_reply(a, 810, &type, p, &len) < 0 ||
+        type != LMUX_HC2_ERROR || len < 4 || lmux_get_le32(p) != LMUX_HC2_E_INVALID_ARGUMENT ||
+        kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    where = "FILE terminal state and notification belong to resumed owner";
+    if (hc2_wait_file_done(a, op, 10000) < 0 || files_equal(src, dst) < 0 ||
+        hc2_file_status_token(a, 811, "ns", "token") < 0 ||
+        hc2_wait_reply(a, 811, &type, p, &len) < 0 ||
+        type != LMUX_HC2_FILE_STATE || len < 96 || p[53] != LMUX_HC2_FILE_DONE_STATE)
+        goto out;
+    where = "identical tokens in another session are independent operations";
+    close(a);
+    a = -1;
+    b = hc2_connect_hello(structured);
+    if (b < 0 || hc2_session_request(b, LMUX_HC2_SESSION_RESUME, 840, sb) < 0 ||
+        hc2_test_acquire_owner(b) < 0 ||
+        hc2_status_roundtrip(b, 841) < 0 || kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    if (hc2_file_start_idempotent(b, LMUX_HC2_FILE_PUT_START_IDEMPOTENT,
+                                  842, "ns", "token", src, dst) < 0 ||
+        hc2_wait_reply(b, 842, &type, p, &len) < 0 ||
+        type != LMUX_HC2_FILE_STATE || len < 96 ||
+        hc2_test_get_u64(p) == op)
+        goto out;
+    uint64_t other_op = hc2_test_get_u64(p);
+    hc2_test_put_u64(p, op);
+    if (hc2_send_frame(b, LMUX_HC2_FILE_STATUS, 843, p, 8) < 0 ||
+        hc2_expect_error(b, 843, LMUX_HC2_E_NOT_FOUND) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 844, sa) < 0)
+        goto out;
+    hc2_test_put_u64(p, other_op);
+    if (hc2_send_frame(a, LMUX_HC2_FILE_STATUS, 845, p, 8) < 0 ||
+        hc2_wait_reply(a, 845, &type, p, &len) < 0 ||
+        type != LMUX_HC2_ERROR || len < 4 || lmux_get_le32(p) != LMUX_HC2_E_NOT_FOUND)
+        goto out;
+    hc2_test_put_u64(p, other_op);
+    if (hc2_send_frame(b, LMUX_HC2_FILE_CANCEL, 846, p, 8) < 0 ||
+        hc2_wait_reply(b, 846, &type, p, &len) < 0 ||
+        type != LMUX_HC2_FILE_STATE || len < 96 || p[53] != LMUX_HC2_FILE_CANCELLED ||
+        kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    if (hc2_status_roundtrip(b, 847) < 0) /* no A notifications at B */
+        goto out;
+    close(b);
+    b = -1;
+    where = "worker replacement loses session-owned EXEC, not session identity";
+    if (kill(worker, SIGKILL) < 0)
+        goto out;
+    worker = wait_child_pid(sup, worker, 10000);
+    if (worker <= 0 ||
+        wait_ready_layers(control, 1, 15000, out, sizeof(out)) < 0 ||
+        wait_exec_service_ready(control, 15000, out, sizeof(out)) < 0)
+        goto out;
+    do {
+        if (hc2_read_frame(a, &type, &req, p, &len, 10000) < 0)
+            goto out;
+    } while (type != LMUX_HC2_EXEC_LOST || len < 12 ||
+             hc2_test_get_u64(p) != ref);
+    if (len < 12 || hc2_test_get_u64(p) != ref)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_ATTACH, 820, p, 8) < 0 ||
+        hc2_wait_reply(a, 820, &type, p, &len) < 0 ||
+        type != LMUX_HC2_ERROR || len < 4 || lmux_get_le32(p) != LMUX_HC2_E_NOT_FOUND)
+        goto out;
+    where = "daemon restart invalidates old credential without repeating operations";
+    stop_pid(host);
+    host = -1;
+    close(a);
+    a = -1;
+    host = spawn_host_structured(carrier, control, structured, pty_arg, file_arg);
+    if (host <= 0 ||
+        wait_ready_layers(control, 1, 15000, out, sizeof(out)) < 0)
+        goto out;
+    a = hc2_connect_hello(structured);
+    if (a < 0 || hc2_send_frame(a, LMUX_HC2_SESSION_RESUME, 830, sa, 56) < 0 ||
+        hc2_expect_error(a, 830, LMUX_HC2_E_SESSION_LOST) < 0)
+        goto out;
+    {
+        struct stat st;
+        if (stat(marker, &st) < 0 || st.st_size != 1 ||
+            stat(lost_marker, &st) < 0 || st.st_size != 1)
+            goto out;
+    }
+    rc = 0;
+out:
+    if (rc)
+        fprintf(stderr, "structured_session where=%s\n", where);
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    if (c >= 0) close(c);
+    if (stopped) kill(worker, SIGCONT);
+    if (commands[0] >= 0) close(commands[0]);
+    if (commands[1] >= 0) close(commands[1]);
+    stop_pid(host);
+    stop_pid(sup);
+    unlink(carrier); unlink(control); unlink(structured); unlink(console); unlink(file_sock);
+    unlink(src); unlink(dst); unlink(marker); unlink(lost_marker);
+    rmdir(dir);
+    return rc;
+}
+
 static int structured_control_test(void)
 {
     char dir[] = "/tmp/lmux-structured-it-XXXXXX";
@@ -10955,10 +11985,6 @@ static int structured_control_test(void)
     int done = 0;
     int worker_stopped = 0;
     const char *where = "setup";
-    int file_disconnect_errno = 0;
-    int file_disconnect_state = -1;
-    uint64_t file_disconnect_expected_req = 0;
-    uint64_t file_disconnect_observed_op = 0;
 
     if (hc2_reader_fragmentation_selftest() < 0) {
         fprintf(stderr, "structured_control where=reader fragmentation\n");
@@ -11020,7 +12046,7 @@ static int structured_control_test(void)
     if (fd < 0)
         goto out;
     where = "handshake second client";
-    if (hc2_second_client_rejected(structured) < 0)
+    if (hc2_second_client_status_only(structured, fd) < 0)
         goto out;
     where = "handshake status send";
     if (hc2_send_frame(fd, LMUX_HC2_STATUS_REQUEST, 2, NULL, 0) < 0)
@@ -11405,18 +12431,16 @@ static int structured_control_test(void)
 
     where = "structured file disconnect start PUT";
     done = 0;
-    if (make_file(file_src, 64u * 1024u * 1024u) < 0 ||
+    unlink(file_target);
+    if (make_file(file_src, 1024u * 1024u) < 0 ||
         hc2_file_start(fd, LMUX_HC2_FILE_PUT_START, 47,
                        file_src, file_target) < 0) {
-        file_disconnect_errno = errno;
         goto out;
     }
     where = "structured file disconnect wait FILE_STARTED";
-    file_disconnect_expected_req = 47;
     file_op = 0;
     while (!file_op) {
         if (hc2_read_frame(fd, &type, &req, payload, &len, 10000) < 0) {
-            file_disconnect_errno = errno;
             goto out;
         }
         if (type == LMUX_HC2_FILE_STARTED && req == 47 && len >= 24)
@@ -11429,72 +12453,34 @@ static int structured_control_test(void)
     fd = -1;
     fd = hc2_connect_hello(structured);
     if (fd < 0) {
-        file_disconnect_errno = errno;
         goto out;
     }
     where = "structured file disconnect send FILE_STATUS";
-    file_disconnect_expected_req = 48;
     hc2_test_put_u64(payload, file_op);
     if (hc2_send_frame(fd, LMUX_HC2_FILE_STATUS, 48, payload, 8) < 0) {
-        file_disconnect_errno = errno;
         goto out;
     }
-    where = "structured file disconnect wait FILE_STATE";
-    for (;;) {
-        if (hc2_read_frame(fd, &type, &req, payload, &len, 10000) < 0) {
-            file_disconnect_errno = errno;
-            goto out;
-        }
-        if (type == LMUX_HC2_FILE_STATE && req == 48) {
-            where = "structured file disconnect verify FILE_STATE";
-            if (len < 96)
+    /* M2: a new connection cannot recover ownership from an operation id.
+     * The daemon still completes the transfer, with no unsolicited events
+     * delivered to this replacement connection. */
+    where = "structured file disconnect ownership isolation";
+    if (hc2_expect_error(fd, 48, LMUX_HC2_E_NOT_FOUND) < 0)
+        goto out;
+    hc2_test_put_u64(payload, file_op);
+    if (hc2_send_frame(fd, LMUX_HC2_FILE_CANCEL, 49, payload, 8) < 0 ||
+        hc2_expect_error(fd, 49, LMUX_HC2_E_NOT_FOUND) < 0)
+        goto out;
+    {
+        long long deadline = now_ms() + 10000;
+        do {
+            if (hc2_status_roundtrip(fd, 50) < 0 ||
+                read_status(control, out, sizeof(out)) < 0)
                 goto out;
-            file_disconnect_observed_op = hc2_test_get_u64(payload);
-            file_disconnect_state = payload[53];
-            if (file_disconnect_observed_op != file_op ||
-                (file_disconnect_state != LMUX_HC2_FILE_RUNNING &&
-                 file_disconnect_state != LMUX_HC2_FILE_DONE_STATE))
-                goto out;
-            if (file_disconnect_state == LMUX_HC2_FILE_RUNNING) {
-                where = "structured file disconnect send FILE_CANCEL";
-                file_disconnect_expected_req = 49;
-                hc2_test_put_u64(payload, file_op);
-                if (hc2_send_frame(fd, LMUX_HC2_FILE_CANCEL, 49,
-                                   payload, 8) < 0) {
-                    file_disconnect_errno = errno;
-                    goto out;
-                }
-            } else {
-                done = 1;
-            }
-            break;
-        }
-        if (type == LMUX_HC2_FILE_ERROR || type == LMUX_HC2_ERROR)
-            goto out;
-    }
-    if (!done) {
-        where = "structured file disconnect wait CANCELLED";
-        file_disconnect_expected_req = 49;
-        file_disconnect_observed_op = 0;
-        file_disconnect_state = -1;
-        for (;;) {
-            if (hc2_read_frame(fd, &type, &req, payload, &len, 10000) < 0) {
-                file_disconnect_errno = errno;
-                goto out;
-            }
-            if (type == LMUX_HC2_FILE_STATE && req == 49) {
-                if (len < 96)
-                    goto out;
-                file_disconnect_observed_op = hc2_test_get_u64(payload);
-                file_disconnect_state = payload[53];
-                if (file_disconnect_observed_op != file_op ||
-                    file_disconnect_state != LMUX_HC2_FILE_CANCELLED)
-                    goto out;
+            if (path_exists_now(file_target) && files_equal(file_src, file_target) == 0)
                 break;
-            }
-            if (type == LMUX_HC2_FILE_ERROR || type == LMUX_HC2_ERROR)
-                goto out;
-        }
+        } while (now_ms() < deadline);
+        if (files_equal(file_src, file_target) < 0)
+            goto out;
     }
 
     {
@@ -11503,7 +12489,7 @@ static int structured_control_test(void)
         uint8_t state = 0;
         int i;
 
-        where = "idempotent start lost response running";
+        where = "idempotent same-connection running token lookup";
         if (make_file(file_src, 64u * 1024u * 1024u) < 0 ||
             kill(worker, SIGSTOP) < 0)
             goto out;
@@ -11516,11 +12502,7 @@ static int structured_control_test(void)
                                 &discarded_op) < 0 ||
             state != LMUX_HC2_FILE_RUNNING || !discarded_op)
             goto out;
-        close(fd);
-        fd = -1;
-        fd = hc2_connect_hello_retry(structured, 3000);
-        if (fd < 0 ||
-            hc2_file_status_token(fd, 501, request_namespace,
+        if (hc2_file_status_token(fd, 501, request_namespace,
                                   "lost-running") < 0 ||
             hc2_wait_file_state(fd, 501, 10000, &state,
                                 &recovered_op) < 0 ||
@@ -11545,7 +12527,7 @@ static int structured_control_test(void)
             hc2_expect_error(fd, 503, LMUX_HC2_E_INVALID_ARGUMENT) < 0)
             goto out;
 
-        where = "idempotent recovered cancel";
+        where = "idempotent same-connection cancel";
         hc2_test_put_u64(payload, recovered_op);
         if (hc2_send_frame(fd, LMUX_HC2_FILE_CANCEL, 504,
                            payload, 8) < 0 ||
@@ -11555,7 +12537,7 @@ static int structured_control_test(void)
             goto out;
         worker_stopped = 0;
 
-        where = "idempotent start lost response done";
+        where = "idempotent same-connection terminal token lookup";
         if (make_file(file_src, 1024u * 1024u) < 0 ||
             hc2_file_start_idempotent(
                 fd, LMUX_HC2_FILE_PUT_START_IDEMPOTENT, 510,
@@ -11564,11 +12546,6 @@ static int structured_control_test(void)
             hc2_wait_file_state(fd, 510, 10000, &state,
                                 &discarded_op) < 0 ||
             !discarded_op)
-            goto out;
-        close(fd);
-        fd = -1;
-        fd = hc2_connect_hello_retry(structured, 3000);
-        if (fd < 0)
             goto out;
         if (hc2_file_status_token(fd, 511, request_namespace,
                                   "lost-done") < 0 ||
@@ -11628,7 +12605,7 @@ static int structured_control_test(void)
             goto out;
     }
 
-    where = "disconnect reattach";
+    where = "disconnect reattach unsupported without ownership registry";
     if (hc2_exec_start(fd, 7, "", argv3, 3) < 0)
         goto out;
     ref = 0;
@@ -11648,38 +12625,14 @@ static int structured_control_test(void)
     where = "disconnect reattach";
     close(fd);
     fd = -1;
-    usleep(250000);
     fd = hc2_connect_hello(structured);
     if (fd < 0)
         goto out;
     hc2_test_put_u64(payload, ref);
     if (hc2_send_frame(fd, LMUX_HC2_EXEC_ATTACH, 8, payload, 8) < 0)
         goto out;
-    memset(stdout_seen, 0, sizeof(stdout_seen));
-    done = 0;
-    while (!done) {
-        if (hc2_read_frame(fd, &type, &req, payload, &len, 7000) < 0)
-            goto out;
-        if (type == LMUX_HC2_EXEC_STDOUT && len >= 8) {
-            size_t old = strlen(stdout_seen);
-            if (old + len - 8 >= sizeof(stdout_seen))
-                goto out;
-            memcpy(stdout_seen + old, payload + 8, len - 8);
-        } else if (type == LMUX_HC2_EXEC_STATE && len >= 32 &&
-                   payload[16] == V2_EXEC_STATUS_DONE) {
-            done = 1;
-        } else if (type == LMUX_HC2_ERROR && req == 8 && len >= 4 &&
-                   (lmux_get_le32(payload) == LMUX_HC2_E_BUSY ||
-                    lmux_get_le32(payload) == LMUX_HC2_E_NOT_CONNECTED)) {
-            hc2_test_put_u64(payload, ref);
-            if (hc2_send_frame(fd, LMUX_HC2_EXEC_ATTACH, 8, payload, 8) < 0)
-                goto out;
-        } else if (type == LMUX_HC2_ERROR && len >= 4 &&
-                   lmux_get_le32(payload) != LMUX_HC2_OK) {
-            goto out;
-        }
-    }
-    if (strcmp(stdout_seen, "LATE") != 0)
+    if (hc2_expect_error(fd, 8, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        hc2_status_roundtrip(fd, 9) < 0)
         goto out;
 
     rc = 0;
@@ -11689,22 +12642,6 @@ out:
         fprintf(stderr, "last=%s(%u) req=%llu len=%u err=%u\n",
                 hc2_type_name(type), type, (unsigned long long)req, len,
                 (type == LMUX_HC2_ERROR && len >= 4) ? lmux_get_le32(payload) : 0);
-        if (strncmp(where, "structured file disconnect", 26) == 0) {
-            fprintf(stderr,
-                    "file_disconnect errno=%d(%s) expected_req=%llu "
-                    "last_req=%llu op=%llu observed_op=%llu state=%d "
-                    "file_err=%u\n",
-                    file_disconnect_errno,
-                    file_disconnect_errno ? strerror(file_disconnect_errno) :
-                        "none",
-                    (unsigned long long)file_disconnect_expected_req,
-                    (unsigned long long)req,
-                    (unsigned long long)file_op,
-                    (unsigned long long)file_disconnect_observed_op,
-                    file_disconnect_state,
-                    (type == LMUX_HC2_FILE_ERROR && len >= 12) ?
-                        lmux_get_le32(payload + 8) : 0);
-        }
     }
     if (fd >= 0)
         close(fd);
@@ -11717,6 +12654,9 @@ out:
     unlink(structured);
     unlink(console);
     unlink(file_sock);
+    unlink(file_src);
+    unlink(file_target);
+    unlink(file_got);
     rmdir(dir);
     return rc;
 }
@@ -12313,7 +13253,9 @@ static int structured_worker_replacement_test(void)
     uint8_t token_file_state = 0;
     uint32_t len;
     long shell_pid = -1, shell_pid_after = -1;
-    const char *argv[] = {"/bin/sh", "-c", "printf PRE; sleep 30"};
+    /* Remain live until worker replacement, independent of how long the
+     * byte-at-a-time 64 MiB FILE fixture takes to create on this machine. */
+    const char *argv[] = {"/bin/sh", "-c", "printf PRE; exec /bin/cat"};
     const char *argv_true[] = {"/bin/true"};
     char stdout_seen[32] = {0};
     char fresh_stdout_seen[32] = {0};
@@ -12427,6 +13369,11 @@ static int structured_worker_replacement_test(void)
     while (!lost_seen) {
         if (hc2_read_frame(fd, &type, &req, payload, &len, 10000) < 0)
             goto out;
+        last_type = type;
+        last_req = req;
+        last_len = len;
+        if (type == LMUX_HC2_ERROR && len >= 4)
+            last_error = lmux_get_le32(payload);
         if (type == LMUX_HC2_EXEC_LOST) {
             if (lost_seen || len < 12 || hc2_test_get_u64(payload) != ref)
                 goto out;
@@ -13962,6 +14909,891 @@ fail:
     return -1;
 }
 
+/* Each child keeps a window of small requests outstanding. A pipe byte is
+ * evidence of eight matched replies, not a timer or simply process liveness. */
+static void hc2_flood_child(int fd, int note)
+{
+    uint8_t frames[8 * LMUX_HC2_HEADER_LEN], p[LMUX_HC2_MAX_PAYLOAD];
+    uint64_t base = 100000, req;
+    uint16_t type;
+    uint32_t len;
+    for (;;) {
+        for (unsigned i = 0; i < 8; i++)
+            if (hc2_build_frame(frames + i * LMUX_HC2_HEADER_LEN,
+                               LMUX_HC2_HEADER_LEN,
+                               i & 1 ? LMUX_HC2_STATUS_REQUEST :
+                                       LMUX_HC2_STATUS_DETAIL_REQUEST,
+                               base + i, NULL, 0) != LMUX_HC2_HEADER_LEN)
+                _exit(10);
+        if (write_all(fd, frames, sizeof(frames)) < 0)
+            _exit(11);
+        for (unsigned i = 0; i < 8; i++)
+            if (hc2_read_frame(fd, &type, &req, p, &len, 3000) < 0 ||
+                req != base + i ||
+                type != (i & 1 ? LMUX_HC2_STATUS_REPLY :
+                                 LMUX_HC2_STATUS_DETAIL_REPLY))
+                _exit(12);
+        if (write(note, ".", 1) < 0 && errno != EAGAIN)
+            _exit(13);
+        base += 8;
+    }
+}
+
+static int hc2_flood_progress(int notes[7], unsigned counts[7])
+{
+    for (unsigned i = 0; i < 7; i++) {
+        struct pollfd pfd = {notes[i], POLLIN, 0};
+        uint8_t b[4096];
+        if (poll(&pfd, 1, 3000) != 1 || !(pfd.revents & POLLIN))
+            return -1;
+        ssize_t n = read(notes[i], b, sizeof(b));
+        if (n <= 0)
+            return -1;
+        counts[i] += (unsigned)n * 8;
+    }
+    return 0;
+}
+
+static int structured_fairness_test(void)
+{
+    char dir[] = "/tmp/lmux-hc2-fair-XXXXXX";
+    char carrier[160], control[160], structured[160], console[160], file[160];
+    char src[160], dst[160], gate[160], command[400], hex[800], legacy_req[1000];
+    char pty_arg[360], file_arg[240], status[32768], self[512];
+    pid_t sup = -1, host = -1, worker = -1, floods[7] = {0};
+    int owner = -1, slow = -1, legacy = -1, stopped = 0, peers[7], notes[7], rc = 1;
+    int commands[2] = {-1, -1};
+    unsigned counts[7] = {0}, status_count = 0;
+    uint8_t p[LMUX_HC2_MAX_PAYLOAD], credential[56], data[4096];
+    uint16_t type = 0;
+    uint64_t req = 0, ref = 0, op = 0;
+    uint32_t len = 0;
+    size_t got = 0;
+    const char *where = "setup";
+    const char *argv[] = {self, "--exec-helper", "stream-output", "262144"};
+    for (unsigned i = 0; i < 7; i++)
+        peers[i] = notes[i] = -1;
+    if (!mkdtemp(dir))
+        return 1;
+    snprintf(carrier, sizeof(carrier), "%s/carrier", dir);
+    snprintf(control, sizeof(control), "%s/control", dir);
+    snprintf(structured, sizeof(structured), "%s/hc2", dir);
+    snprintf(console, sizeof(console), "%s/console", dir);
+    snprintf(file, sizeof(file), "%s/file", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    snprintf(dst, sizeof(dst), "%s/dst", dir);
+    snprintf(gate, sizeof(gate), "%s/gate", dir);
+    snprintf(pty_arg, sizeof(pty_arg), "console1:%s:/bin/sh", console);
+    snprintf(file_arg, sizeof(file_arg), "files:%s", file);
+    if (!realpath("build/host/test_supervisor_integration", self))
+        goto out;
+    sup = spawn_supervisor_with_storage(carrier, NULL);
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, commands) < 0)
+        goto out;
+    host = spawn_host_operator(carrier, control, structured, pty_arg, file_arg,
+                              commands[1], commands[0]);
+    close(commands[1]); commands[1] = -1;
+    if (sup <= 0 || host <= 0 ||
+        (worker = wait_child_pid(sup, -1, 10000)) <= 0 ||
+        wait_ready_layers(control, 1, 15000, status, sizeof(status)) < 0 ||
+        wait_exec_service_ready(control, 15000, status, sizeof(status)) < 0)
+        goto out;
+    owner = hc2_connect_hello_retry(structured, 3000);
+    if (owner < 0 ||
+        hc2_session_request(owner, LMUX_HC2_SESSION_OPEN, 1, credential) < 0)
+        goto out;
+    where = "seven persistent floods including highest slot";
+    for (unsigned i = 0; i < 7; i++) {
+        int pp[2];
+        peers[i] = hc2_connect_hello(structured);
+        if (peers[i] < 0 || pipe2(pp, O_CLOEXEC | O_NONBLOCK) < 0)
+            goto out;
+        notes[i] = pp[0];
+        floods[i] = fork();
+        if (floods[i] == 0) {
+            close(owner);
+            close(pp[0]);
+            for (unsigned j = 0; j < i; j++) {
+                if (peers[j] >= 0) close(peers[j]);
+                close(notes[j]);
+            }
+            hc2_flood_child(peers[i], pp[1]);
+            _exit(14);
+        }
+        close(pp[1]);
+        close(peers[i]); peers[i] = -1;
+        if (floods[i] < 0)
+            goto out;
+    }
+    if (hc2_flood_progress(notes, counts) < 0)
+        goto out;
+    {
+        int excess = wait_connect(structured, 1000);
+        if (excess < 0)
+            goto out;
+        int rejected = wait_for_eof(excess, 3000) == 0;
+        close(excess);
+        if (!rejected)
+            goto out;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        if (hc2_status_roundtrip(owner, 100 + i) < 0)
+            goto out;
+        status_count++;
+    }
+    if (hc2_flood_progress(notes, counts) < 0)
+        goto out;
+    where = "binary output and terminal autopoll under persistent floods";
+    if (hc2_exec_start_ready_ref(owner, 200, "", argv, 4, &ref) < 0)
+        goto out;
+    {
+        long long end = now_ms() + 10000;
+        int done = 0;
+        while (!done && now_ms() < end) {
+            if (hc2_read_frame(owner, &type, &req, p, &len,
+                               (int)(end - now_ms())) < 0)
+                goto out;
+            if (type == LMUX_HC2_EXEC_STDOUT && len >= 8) {
+                if (hc2_test_get_u64(p) != ref)
+                    goto out;
+                for (unsigned i = 8; i < len; i++, got++)
+                    if (p[i] != (uint8_t)(got & 255))
+                        goto out;
+            } else if (type == LMUX_HC2_EXEC_STATE && len >= 32 &&
+                       p[16] == V2_EXEC_STATUS_DONE) {
+                if (got != 262144 || lmux_get_le32(p + 20) != 0)
+                    goto out;
+                done = 1;
+            } else if (type == LMUX_HC2_EXEC_LOST || type == LMUX_HC2_ERROR)
+                goto out;
+        }
+        if (!done)
+            goto out;
+    }
+    if (hc2_flood_progress(notes, counts) < 0)
+        goto out;
+    where = "disconnect/resume and slot reuse under floods";
+    close(owner); owner = -1;
+    if (control_request_test(control, "STATUS\n", status, sizeof(status)) < 0)
+        goto out;
+    owner = hc2_connect_hello_retry(structured, 3000);
+    if (owner < 0 ||
+        hc2_session_request(owner, LMUX_HC2_SESSION_RESUME, 300, credential) < 0 ||
+        hc2_test_acquire_owner(owner) < 0)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(owner, LMUX_HC2_EXEC_STATUS, 301, p, 8) < 0 ||
+        hc2_wait_reply(owner, 301, &type, p, &len) < 0 ||
+        type != LMUX_HC2_EXEC_STATE || len < 32 || p[16] != V2_EXEC_STATUS_DONE)
+        goto out;
+    where = "FILE coexistence and authoritative terminal state";
+    for (unsigned i = 0; i < sizeof(data); i++) data[i] = (uint8_t)i;
+    {
+        int f = open(src, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (f < 0)
+            goto out;
+        for (unsigned i = 0; i < 64; i++)
+            if (write_all(f, data, sizeof(data)) < 0) {
+                close(f);
+                goto out;
+            }
+        close(f);
+    }
+    if (hc2_file_start_idempotent(owner, LMUX_HC2_FILE_PUT_START_IDEMPOTENT,
+                                  400, "fair", "one", src, dst) < 0 ||
+        hc2_wait_file_state(owner, 400, 3000, NULL, &op) < 0)
+        goto out;
+    {
+        unsigned progress = 0;
+        uint64_t bytes = 0;
+        int done = 0;
+        long long end = now_ms() + 10000;
+        while (!done && now_ms() < end) {
+            if (hc2_read_frame(owner, &type, &req, p, &len,
+                               (int)(end - now_ms())) < 0)
+                goto out;
+            if (type == LMUX_HC2_FILE_PROGRESS) {
+                if (len != 16 || hc2_test_get_u64(p) != op ||
+                    hc2_test_get_u64(p + 8) <= bytes ||
+                    hc2_test_get_u64(p + 8) > 262144)
+                    goto out;
+                bytes = hc2_test_get_u64(p + 8);
+                progress++;
+            } else if (type == LMUX_HC2_FILE_DONE) {
+                if (len != 48 || hc2_test_get_u64(p) != op ||
+                    hc2_test_get_u64(p + 8) != 262144)
+                    goto out;
+                done = 1;
+            } else if (type == LMUX_HC2_FILE_ERROR || type == LMUX_HC2_ERROR)
+                goto out;
+        }
+        uint8_t state = 0;
+        if (!done || !progress || progress > 4 || files_equal(src, dst) < 0 ||
+            hc2_file_status_token(owner, 402, "fair", "one") < 0 ||
+            hc2_wait_file_state(owner, 402, 3000, &state, NULL) < 0 ||
+            state != LMUX_HC2_FILE_DONE_STATE || hc2_flood_progress(notes, counts) < 0)
+            goto out;
+        fprintf(stderr, "HC2 FILE sparse_progress=%u bytes=262144 retained=DONE\n", progress);
+    }
+    where = "FIFO FILE source rejected without blocking the loop";
+    unlink(src);
+    if (mkfifo(src, 0600) < 0 ||
+        hc2_file_start(owner, LMUX_HC2_FILE_PUT_START, 401, src, dst) < 0 ||
+        hc2_expect_error(owner, 401, LMUX_HC2_E_INVALID_ARGUMENT) < 0 ||
+        hc2_flood_progress(notes, counts) < 0)
+        goto out;
+    where = "EXEC binary data while legacy holds the one control lane";
+    {
+        const char *cat[] = {"/bin/cat"};
+        if (hc2_exec_start_ready_ref(owner, 500, "", cat, 1, &ref) < 0)
+            goto out;
+        /* The legacy transaction stays active until the explicit file barrier.
+         * Target and transport remain live, unlike SIGSTOP of the whole worker.
+         * This catches the old exec_active early return deterministically. */
+        snprintf(command, sizeof(command),
+                 "while [ ! -e '%s' ]; do sleep 0.01; done", gate);
+        if (hex_encode_cstr(command, hex, sizeof(hex)) < 0)
+            goto out;
+        snprintf(legacy_req, sizeof(legacy_req),
+                 "EXEC START - 2f62696e2f7368 2d63 %s\n", hex);
+        legacy = wait_connect(control, 1000);
+        if (legacy < 0 || write_all(legacy, legacy_req, strlen(legacy_req)) < 0 ||
+            read_until(legacy, "OK EXEC", status, sizeof(status), 3000) < 0)
+            goto out;
+        hc2_test_put_u64(p, ref);
+        memcpy(p + 8, data, 2048);
+        if (hc2_send_frame(owner, LMUX_HC2_EXEC_STDIN_DATA, 501, p, 2056) < 0)
+            goto out;
+        size_t echo = 0;
+        int ack = 0;
+        long long end = now_ms() + 3000;
+        while ((!ack || echo < 2048) && now_ms() < end) {
+            if (hc2_read_frame(owner, &type, &req, p, &len,
+                               (int)(end - now_ms())) < 0)
+                goto out;
+            if (type == LMUX_HC2_EXEC_STDOUT && len >= 8) {
+                for (unsigned i = 8; i < len; i++, echo++)
+                    if (echo >= 2048 || p[i] != data[echo])
+                        goto out;
+            } else if (type == LMUX_HC2_ERROR && req == 501 && len >= 4 &&
+                       lmux_get_le32(p) == LMUX_HC2_OK)
+                ack = 1;
+            else if (type == LMUX_HC2_ERROR || type == LMUX_HC2_EXEC_LOST)
+                goto out;
+        }
+        if (!ack || echo != 2048 || hc2_flood_progress(notes, counts) < 0)
+            goto out;
+        int f = open(gate, O_CREAT | O_WRONLY, 0600);
+        if (f < 0)
+            goto out;
+        close(f);
+        if (read_until(legacy, "DONE", status, sizeof(status), 5000) < 0)
+            goto out;
+        close(legacy); legacy = -1;
+    }
+    where = "active owner resume under floods, without replaying stdin";
+    close(owner); owner = -1;
+    if (control_request_test(control, "STATUS\n", status, sizeof(status)) < 0)
+        goto out;
+    owner = hc2_connect_hello_retry(structured, 3000);
+    if (owner < 0 ||
+        hc2_session_request(owner, LMUX_HC2_SESSION_RESUME, 550, credential) < 0 ||
+        hc2_test_acquire_owner(owner) < 0)
+        goto out;
+    where = "bounded control saturation behind stopped-worker reply barrier";
+    if (kill(worker, SIGSTOP) < 0)
+        goto out;
+    stopped = 1;
+    hc2_test_put_u64(p, ref);
+    for (unsigned i = 0; i < 16; i++)
+        if (hc2_send_frame(owner, LMUX_HC2_EXEC_STATUS, 600 + i, p, 8) < 0)
+            goto out;
+    if (hc2_send_frame(owner, LMUX_HC2_STATUS_REQUEST, 699, NULL, 0) < 0)
+        goto out;
+    {
+        unsigned rejected = 0, accepted = 0;
+        int seen[16] = {0};
+        for (;;) {
+            if (hc2_read_frame(owner, &type, &req, p, &len, 3000) < 0)
+                goto out;
+            if (type == LMUX_HC2_STATUS_REPLY && req == 699)
+                break;
+            if (type == LMUX_HC2_EXEC_STDOUT || type == LMUX_HC2_EXEC_STDERR)
+                goto out; /* no replay of the previously accepted stdin */
+            if (req >= 600 && req < 616) {
+                if (seen[req - 600]++ || type != LMUX_HC2_ERROR || len < 4 ||
+                    lmux_get_le32(p) != LMUX_HC2_E_RESOURCE_LIMIT)
+                    goto out;
+                rejected++;
+            }
+        }
+        if (rejected < 7 || rejected >= 16 || kill(worker, SIGCONT) < 0)
+            goto out;
+        stopped = 0;
+        while (accepted + rejected < 16) {
+            if (hc2_read_frame(owner, &type, &req, p, &len, 5000) < 0)
+                goto out;
+            if (type == LMUX_HC2_EXEC_STDOUT || type == LMUX_HC2_EXEC_STDERR)
+                goto out;
+            if (req >= 600 && req < 616) {
+                if (seen[req - 600]++ || type != LMUX_HC2_EXEC_STATE)
+                    goto out;
+                accepted++;
+            }
+        }
+        fprintf(stderr, "HC2 saturation accepted=%u resource_limit=%u\n",
+                accepted, rejected);
+    }
+    where = "autopoll terminal opportunity under continuous external control";
+    {
+        uint64_t other = 0, next = 10000;
+        const char *cat[] = {"/bin/cat"};
+        if (hc2_exec_start_ready_ref(owner, 700, "", cat, 1, &other) < 0)
+            goto out;
+        hc2_test_put_u64(p, ref);
+        if (hc2_send_frame(owner, LMUX_HC2_EXEC_STDIN_CLOSE, 701, p, 8) < 0)
+            goto out;
+        hc2_test_put_u64(p, other);
+        for (unsigned i = 0; i < 4; i++)
+            if (hc2_send_frame(owner, LMUX_HC2_EXEC_STATUS, next++, p, 8) < 0)
+                goto out;
+        unsigned external = 0;
+        int done = 0;
+        long long end = now_ms() + 7000;
+        while (!done && now_ms() < end) {
+            if (hc2_read_frame(owner, &type, &req, p, &len,
+                               (int)(end - now_ms())) < 0)
+                goto out;
+            if (type == LMUX_HC2_EXEC_STATE && req >= 10000) {
+                external++;
+                hc2_test_put_u64(p, other);
+                if (hc2_send_frame(owner, LMUX_HC2_EXEC_STATUS, next++, p, 8) < 0)
+                    goto out;
+            } else if (type == LMUX_HC2_EXEC_STATE && len >= 32 &&
+                       hc2_test_get_u64(p) == ref && p[16] == V2_EXEC_STATUS_DONE)
+                done = 1;
+            else if (type == LMUX_HC2_EXEC_LOST ||
+                     (type == LMUX_HC2_ERROR && len >= 4 &&
+                      lmux_get_le32(p) != LMUX_HC2_OK))
+                goto out;
+        }
+        fprintf(stderr, "HC2 autopoll terminal=%d external_replies=%u\n", done, external);
+        if (!done || !external || hc2_flood_progress(notes, counts) < 0)
+            goto out;
+        hc2_test_put_u64(p, other);
+        if (hc2_send_frame(owner, LMUX_HC2_EXEC_STDIN_CLOSE, 702, p, 8) < 0)
+            goto out;
+        if (hc2_test_exec_done(owner, other) < 0)
+            goto out;
+    }
+    where = "full-duplex binary CLI and EOF under seven floods";
+    close(owner); owner = -1;
+    if (control_request_test(control, "STATUS\n", status, sizeof(status)) < 0)
+        goto out;
+    {
+        uint8_t input[65536], *out = NULL, *err = NULL;
+        size_t out_len = 0, err_len = 0;
+        int code = -1;
+        const char *duplex[] = {self, "--exec-helper", "stream-full-duplex", "65536"};
+        for (unsigned i = 0; i < sizeof(input); i++) input[i] = (uint8_t)i;
+        int ok = run_lmux_stream_cli(structured, duplex, 4, input, sizeof(input),
+                                    &out, &out_len, &err, &err_len, &code, 15000) == 0 &&
+            code == 0 && out_len == sizeof(input) && err_len == sizeof(input) / 2;
+        for (size_t i = 0; ok && i < out_len; i++)
+            if (out[i] != (uint8_t)(i * 17u + 3u)) ok = 0;
+        for (size_t i = 0; ok && i < err_len; i++)
+            if (err[i] != (uint8_t)(i * 31u + 7u)) ok = 0;
+        free(out); free(err);
+        if (!ok || hc2_flood_progress(notes, counts) < 0)
+            goto out;
+    }
+    where = "full EXEC TX of owner A does not block owner B";
+    {
+        /* Free one observer slot, not the controller policy. A first starts
+         * its process as controller, detaches, then B claims the vacant
+         * controller and starts its own process. A resumes only as observer. */
+        stop_pid(floods[6]); floods[6] = 0;
+        close(notes[6]); notes[6] = -1;
+        if (control_request_test(control, "STATUS\n", status, sizeof(status)) < 0)
+            goto out;
+        owner = hc2_connect_hello_retry(structured, 3000);
+        const char *loop[] = {self, "--exec-helper", "stream-output-loop"};
+        if (owner < 0 ||
+            hc2_session_request(owner, LMUX_HC2_SESSION_RESUME, 800, credential) < 0 ||
+            hc2_test_acquire_owner(owner) < 0 ||
+            hc2_exec_start_ready_ref(owner, 801, "", loop, 3, &ref) < 0)
+            goto out;
+        /* This fixture is explicitly known to have no critical resource.
+         * Classification uses the internal generic hook, never argv sniffing
+         * or a public GDB/noncritical protocol bypass. */
+        if (hc2_test_command(commands[0], owner, 'C', 'c') < 0)
+            goto out;
+        close(owner); owner = -1;
+        if (control_request_test(control, "STATUS\n", status, sizeof(status)) < 0)
+            goto out;
+        owner = hc2_connect_hello_retry(structured, 3000);
+        uint8_t other_credential[56];
+        uint64_t other = 0;
+        const char *cat[] = {"/bin/cat"};
+        if (owner < 0 ||
+            hc2_session_request(owner, LMUX_HC2_SESSION_OPEN, 802, other_credential) < 0 ||
+            hc2_test_acquire_owner(owner) < 0 ||
+            hc2_exec_start_ready_ref(owner, 803, "", cat, 1, &other) < 0)
+            goto out;
+        slow = hc2_connect_hello_retry(structured, 3000);
+        int small = 4096;
+        if (slow < 0)
+            goto out;
+        (void)setsockopt(slow, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+        if (hc2_session_request(slow, LMUX_HC2_SESSION_RESUME, 804, credential) < 0)
+            goto out;
+        /* Do not read A again. Require the actual daemon TX counter to reach
+         * its bound before testing B, not a sleep approximating saturation. */
+        size_t queued = 0;
+        unsigned slow_slot = 0;
+        long long end = now_ms() + 3000;
+        do {
+            if (read_status(control, status, sizeof(status)) < 0)
+                goto out;
+            char *line = status;
+            while ((line = strstr(line, "hc2_client: slot=")) != NULL) {
+                unsigned slot;
+                unsigned long long serial;
+                size_t rx, tx, reserved;
+                if (sscanf(line,
+                           "hc2_client: slot=%u serial=%llu rx=%zu tx=%zu reserved=%zu",
+                           &slot, &serial, &rx, &tx, &reserved) == 5 && tx > queued) {
+                    queued = tx;
+                    slow_slot = slot;
+                }
+                line++;
+            }
+        } while (queued < 64000 && now_ms() < end);
+        if (queued < 64000 || hc2_status_roundtrip(owner, 805) < 0)
+            goto out;
+        hc2_test_put_u64(p, other);
+        memcpy(p + 8, data, 2048);
+        if (hc2_send_frame(owner, LMUX_HC2_EXEC_STDIN_DATA, 806, p, 2056) < 0 ||
+            hc2_send_frame(owner, LMUX_HC2_EXEC_STDIN_CLOSE, 807, p, 8) < 0)
+            goto out;
+        size_t echo = 0;
+        int done = 0;
+        end = now_ms() + 5000;
+        while (!done && now_ms() < end) {
+            if (hc2_read_frame(owner, &type, &req, p, &len,
+                               (int)(end - now_ms())) < 0)
+                goto out;
+            if (type == LMUX_HC2_EXEC_STDOUT && len >= 8) {
+                if (hc2_test_get_u64(p) != other)
+                    goto out;
+                for (unsigned i = 8; i < len; i++, echo++)
+                    if (echo >= 2048 || p[i] != data[echo])
+                        goto out;
+            } else if (type == LMUX_HC2_EXEC_STATE && len >= 32 &&
+                       hc2_test_get_u64(p) == other && p[16] == V2_EXEC_STATUS_DONE)
+                done = 1;
+            else if (type == LMUX_HC2_EXEC_LOST ||
+                     (type == LMUX_HC2_ERROR && len >= 4 &&
+                      lmux_get_le32(p) != LMUX_HC2_OK))
+                goto out;
+        }
+        if (!done || echo != 2048 || read_status(control, status, sizeof(status)) < 0)
+            goto out;
+        char needle[64];
+        snprintf(needle, sizeof(needle), "hc2_client: slot=%u ", slow_slot);
+        if (!strstr(status, needle))
+            goto out; /* isolation must not depend on disconnecting A */
+        fprintf(stderr, "HC2 slow EXEC queued=%zu independent_echo=%zu terminal=%d\n",
+                queued, echo, done);
+    }
+    rc = 0;
+out:
+    fprintf(stderr, "HC2 fairness %s phase=%s status=%u output=%zu replies/slot=",
+            rc ? "FAIL" : "PASS", where, status_count, got);
+    for (unsigned i = 0; i < 7; i++) {
+        fprintf(stderr, "%s%u", i ? "," : "", counts[i]);
+        stop_pid(floods[i]);
+        if (peers[i] >= 0) close(peers[i]);
+        if (notes[i] >= 0) close(notes[i]);
+    }
+    fprintf(stderr, "\n");
+    if (owner >= 0) close(owner);
+    if (slow >= 0) close(slow);
+    if (commands[0] >= 0) close(commands[0]);
+    if (commands[1] >= 0) close(commands[1]);
+    if (legacy >= 0) close(legacy);
+    if (stopped) kill(worker, SIGCONT);
+    stop_pid(host); stop_pid(sup);
+    unlink(carrier); unlink(control); unlink(structured);
+    unlink(console); unlink(file); unlink(src); unlink(dst); unlink(gate); rmdir(dir);
+    return rc;
+}
+
+static int structured_operator_test(void)
+{
+    char dir[] = "/tmp/lmux-operator-it-XXXXXX";
+    char carrier[160], control[160], structured[160], console[160], file[160];
+    char marker[160], accepted[160], stdin_file[160], src[160], dst[160];
+    char pty_arg[360], file_arg[240], command[512], status[32768];
+    int a = -1, b = -1, c = -1, commands[2] = {-1, -1}, stopped = 0, rc = 1;
+    pid_t host = -1, sup = -1, worker = -1;
+    pid_t lease_child = -1;
+    uint8_t sa[56], sb[56], sc[56], state[48], p[LMUX_HC2_MAX_PAYLOAD];
+    uint64_t gen_a = 0, gen_b = 0, ref = 0, req = 0, op = 0;
+    uint16_t type = 0;
+    uint32_t len = 0;
+    const char *where = "setup";
+    const char *argv[] = {"/bin/sh", "-c", command};
+    if (!mkdtemp(dir)) return 1;
+    snprintf(carrier, sizeof(carrier), "%s/carrier", dir);
+    snprintf(control, sizeof(control), "%s/control", dir);
+    snprintf(structured, sizeof(structured), "%s/hc2", dir);
+    snprintf(console, sizeof(console), "%s/console", dir);
+    snprintf(file, sizeof(file), "%s/file", dir);
+    snprintf(marker, sizeof(marker), "%s/forbidden", dir);
+    snprintf(accepted, sizeof(accepted), "%s/accepted", dir);
+    snprintf(stdin_file, sizeof(stdin_file), "%s/stdin", dir);
+    snprintf(src, sizeof(src), "%s/src", dir);
+    snprintf(dst, sizeof(dst), "%s/dst", dir);
+    snprintf(pty_arg, sizeof(pty_arg), "console1:%s:/bin/sh", console);
+    snprintf(file_arg, sizeof(file_arg), "files:%s", file);
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, commands) < 0) goto out;
+    sup = spawn_supervisor_with_storage(carrier, NULL);
+    host = spawn_host_operator(carrier, control, structured, pty_arg, file_arg,
+                              commands[1], commands[0]);
+    close(commands[1]); commands[1] = -1;
+    if (sup <= 0 || host <= 0 || (worker = wait_child_pid(sup, -1, 10000)) <= 0 ||
+        wait_ready_layers(control, 1, 15000, status, sizeof(status)) < 0 ||
+        wait_exec_service_ready(control, 15000, status, sizeof(status)) < 0)
+        goto out;
+    a = hc2_connect_hello_retry(structured, 3000);
+    b = hc2_connect_hello_retry(structured, 3000);
+    c = hc2_connect_hello_retry(structured, 3000);
+    if (a < 0 || b < 0 || c < 0 ||
+        hc2_session_request(a, LMUX_HC2_SESSION_OPEN, 1, sa) < 0 ||
+        hc2_session_request(b, LMUX_HC2_SESSION_OPEN, 1, sb) < 0 ||
+        hc2_session_request(c, LMUX_HC2_SESSION_OPEN, 1, sc) < 0 ||
+        hc2_test_operator(a, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        state[2] != LMUX_HC2_OPERATOR_FREE || hc2_test_get_u64(state + 16))
+        goto out;
+    where = "single owner; standby reads; denied mutations";
+    if (hc2_test_operator(a, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        !(gen_a = hc2_test_get_u64(state + 16)) ||
+        hc2_status_roundtrip(b, 2) < 0)
+        goto out;
+    snprintf(command, sizeof(command), "printf BAD > '%s'", marker);
+    if (hc2_exec_start(b, 3, "", argv, 3) < 0 ||
+        hc2_expect_error(b, 3, LMUX_HC2_E_BUSY) < 0 || path_exists_now(marker))
+        goto out;
+    where = "FIFO waits behind prepared critical START; safe RELEASE BUSY";
+    if (hc2_test_command(commands[0], b, 'G', 'g') < 0)
+        goto out;
+    strcpy(command, "exec /bin/cat");
+    if (hc2_exec_start(a, 10, "", argv, 3) < 0 ||
+        hc2_status_roundtrip(b, 11) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        hc2_test_get_u64(state + 16) || lmux_get_le32(state + 32) != 1 ||
+        hc2_test_operator(c, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        lmux_get_le32(state + 32) != 2 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        lmux_get_le32(state + 32) != 1 || lmux_get_le32(state + 36) != 2)
+        goto out;
+    hc2_test_put_u64(p, gen_a);
+    if (hc2_send_frame(a, LMUX_HC2_OPERATOR_RELEASE, 12, p, 8) < 0 ||
+        hc2_expect_error(a, 12, LMUX_HC2_E_BUSY) < 0 ||
+        hc2_exec_start(b, 13, "", argv, 3) < 0 ||
+        hc2_expect_error(b, 13, LMUX_HC2_E_FENCED) < 0 ||
+        hc2_test_command(commands[0], b, 'U', 'u') < 0 ||
+        hc2_wait_reply(a, 10, &type, p, &len) < 0 ||
+        type != LMUX_HC2_EXEC_STARTED || len < 32)
+        goto out;
+    ref = hc2_test_get_u64(p);
+    if (hc2_test_operator(a, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        !(lmux_get_le32(state + 4) & LMUX_HC2_BLOCK_UNCLASSIFIED_EXEC) ||
+        hc2_test_get_u64(state + 16) != gen_a)
+        goto out;
+    /* A may finish its existing operation while yielding, not START another. */
+    if (hc2_exec_start(a, 14, "", argv, 3) < 0 ||
+        hc2_expect_error(a, 14, LMUX_HC2_E_BUSY) < 0)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_CLOSE, 15, p, 8) < 0 ||
+        hc2_test_exec_done(a, ref) < 0 || hc2_test_acquire_owner(b) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        !(gen_b = hc2_test_get_u64(state + 16)) || gen_b <= gen_a ||
+        hc2_test_operator(a, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        lmux_get_le32(state + 32) != 2 || hc2_test_release(b) < 0 ||
+        hc2_test_acquire_owner(c) < 0 || hc2_test_release(c) < 0 ||
+        hc2_test_acquire_owner(a) < 0)
+        goto out;
+    fprintf(stderr, "operator FIFO A -> B -> C -> A; duplicate tickets suppressed\n");
+    where = "force: prepared/queued requests fenced without target effects";
+    if (hc2_test_operator(a, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0)
+        goto out;
+    gen_a = hc2_test_get_u64(state + 16);
+    if (hc2_test_command(commands[0], b, 'G', 'g') < 0)
+        goto out;
+    snprintf(command, sizeof(command), "printf BAD >> '%s'", marker);
+    for (unsigned i = 0; i < 3; i++)
+        if (hc2_exec_start(a, 40 + i, "", argv, 3) < 0) goto out;
+    if (hc2_status_roundtrip(b, 43) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        hc2_test_operator(c, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        hc2_test_command(commands[0], b, 'F', 'f') < 0)
+        goto out;
+    {
+        unsigned seen = 0;
+        long long end = now_ms() + 5000;
+        while (seen != 7 && now_ms() < end) {
+            if (hc2_read_frame(a, &type, &req, p, &len, (int)(end - now_ms())) < 0)
+                goto out;
+            if (req >= 40 && req <= 42) {
+                unsigned bit = 1u << (req - 40);
+                if ((seen & bit) || type != LMUX_HC2_ERROR || len < 4 ||
+                    lmux_get_le32(p) != LMUX_HC2_E_FENCED) goto out;
+                seen |= bit;
+            } else if (type == LMUX_HC2_EXEC_STARTED) goto out;
+        }
+        if (seen != 7 || path_exists_now(marker)) goto out;
+    }
+    if (hc2_test_operator(a, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        state[3] != LMUX_HC2_OPERATOR_FENCED || hc2_test_get_u64(state + 16) ||
+        hc2_test_operator(a, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        lmux_get_le32(state + 32) != 2 || hc2_test_release(b) < 0 ||
+        hc2_test_acquire_owner(c) < 0 || hc2_test_release(c) < 0 ||
+        hc2_test_acquire_owner(a) < 0)
+        goto out;
+    where = "force after first transport byte: no rollback; START tracked once";
+    if (hc2_test_command(commands[0], b, 'P', 'a') < 0) goto out;
+    snprintf(command, sizeof(command), "printf ONCE >> '%s'; exec /bin/cat", accepted);
+    if (hc2_exec_start(a, 60, "", argv, 3) < 0) goto out;
+    {
+        struct pollfd note = {commands[0], POLLIN, 0};
+        char ch;
+        if (poll(&note, 1, 3000) != 1 || read(commands[0], &ch, 1) != 1 || ch != 'p')
+            goto out;
+    }
+    if (hc2_test_operator(b, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        hc2_test_command(commands[0], b, 'F', 'f') < 0 ||
+        hc2_wait_reply(a, 60, &type, p, &len) < 0 ||
+        type != LMUX_HC2_EXEC_STARTED || len < 32)
+        goto out;
+    ref = hc2_test_get_u64(p);
+    if (wait_path_exists(accepted, 3000) < 0) goto out;
+    {
+        struct stat st;
+        if (stat(accepted, &st) < 0 || st.st_size != 4) goto out;
+    }
+    if (hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        state[2] != LMUX_HC2_OPERATOR_RECOVERY_REQUIRED ||
+        !(gen_b = hc2_test_get_u64(state + 16)))
+        goto out;
+    hc2_test_put_u64(p, ref); p[8] = LMUX_HC2_SIG_TERM;
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_SIGNAL, 61, p, 9) < 0 ||
+        hc2_expect_error(a, 61, LMUX_HC2_E_FENCED) < 0 ||
+        hc2_send_frame(b, LMUX_HC2_EXEC_SIGNAL, 62, p, 9) < 0 ||
+        hc2_expect_error(b, 62, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_RELEASE, gen_b, state) < 0 ||
+        hc2_test_acquire_owner(a) < 0 || hc2_test_kill(a, ref, 63) < 0)
+        goto out;
+    where = "buffered stdin fencing, explicit failure, no replay/automatic EOF";
+    strcpy(command, "exec /bin/cat");
+    if (hc2_exec_start_ready_ref(a, 80, "", argv, 3, &ref) < 0 ||
+        hc2_test_command(commands[0], b, 'I', 'i') < 0)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    memcpy(p + 8, "NO\0REPLAY\xff", 10);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_DATA, 81, p, 18) < 0 ||
+        hc2_expect_error(a, 81, LMUX_HC2_OK) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        hc2_test_command(commands[0], b, 'F', 'f') < 0 ||
+        hc2_expect_error(a, 0, LMUX_HC2_E_FENCED) < 0 ||
+        hc2_test_command(commands[0], b, 'U', 'u') < 0)
+        goto out;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STATUS, 82, p, 8) < 0 ||
+        hc2_wait_reply(a, 82, &type, p, &len) < 0 ||
+        type != LMUX_HC2_EXEC_STATE || len < 32 ||
+        p[16] != V2_EXEC_STATUS_RUNNING || !(lmux_get_le32(p + 28) & 16))
+        goto out;
+    hc2_test_put_u64(p, ref);
+    if (hc2_send_frame(a, LMUX_HC2_EXEC_STDIN_CLOSE, 83, p, 8) < 0 ||
+        hc2_expect_error(a, 83, LMUX_HC2_E_FENCED) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_RELEASE,
+                           hc2_test_get_u64(state + 16), state) < 0 ||
+        hc2_test_acquire_owner(a) < 0 || hc2_test_kill(a, ref, 84) < 0)
+        goto out;
+    /* The only cat output would be replayed stale stdin; DONE requires exact drain. */
+    where = "FILE admission independent of lease; disconnect/resume/FD reuse";
+    {
+        long long end = now_ms() + 3000;
+        do {
+            if (hc2_test_operator(a, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0) goto out;
+            if (!lmux_get_le32(state + 4)) break;
+        } while (now_ms() < end);
+        if (lmux_get_le32(state + 4)) goto out;
+    }
+    if (make_file(src, 262144) < 0 || kill(worker, SIGSTOP) < 0) goto out;
+    stopped = 1;
+    if (hc2_file_start_idempotent(a, LMUX_HC2_FILE_PUT_START_IDEMPOTENT,
+                                  100, "operator", "one", src, dst) < 0 ||
+        hc2_wait_file_state(a, 100, 3000, NULL, &op) < 0 ||
+        hc2_test_release(a) < 0 || hc2_test_acquire_owner(b) < 0)
+        goto out;
+    close(a); a = -1;
+    if (control_request_test(control, "STATUS\n", status, sizeof(status)) < 0) goto out;
+    a = hc2_connect_hello_retry(structured, 3000);
+    if (a < 0 || hc2_session_request(a, LMUX_HC2_SESSION_RESUME, 101, sa) < 0 ||
+        hc2_test_operator(a, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        hc2_test_get_u64(state + 16))
+        goto out;
+    hc2_test_authority(a, 1); /* old cached generation must not regain authority */
+    hc2_test_put_u64(p, op);
+    if (hc2_send_frame(a, LMUX_HC2_FILE_CANCEL, 102, p, 8) < 0 ||
+        hc2_expect_error(a, 102, LMUX_HC2_E_FENCED) < 0 ||
+        hc2_send_frame(b, LMUX_HC2_FILE_CANCEL, 103, p, 8) < 0 ||
+        hc2_expect_error(b, 103, LMUX_HC2_E_NOT_FOUND) < 0 ||
+        hc2_file_status_token(a, 104, "operator", "one") < 0 ||
+        hc2_wait_file_state(a, 104, 3000, NULL, &req) < 0 || req != op ||
+        kill(worker, SIGCONT) < 0)
+        goto out;
+    stopped = 0;
+    if (hc2_wait_file_done(a, op, 10000) < 0 || files_equal(src, dst) < 0)
+        goto out;
+    where = "worker replacement clears implicit EXEC blocker, preserves session";
+    strcpy(command, "exec /bin/cat");
+    if (hc2_exec_start_ready_ref(b, 120, "", argv, 3, &ref) < 0 ||
+        kill(worker, SIGKILL) < 0)
+        goto out;
+    worker = wait_child_pid(sup, worker, 15000);
+    if (worker <= 0 || wait_ready_layers(control, 1, 15000, status, sizeof(status)) < 0 ||
+        wait_exec_service_ready(control, 15000, status, sizeof(status)) < 0)
+        goto out;
+    {
+        int lost = 0;
+        long long end = now_ms() + 10000;
+        while (!lost && now_ms() < end) {
+            if (hc2_read_frame(b, &type, &req, p, &len, (int)(end - now_ms())) < 0) goto out;
+            lost = type == LMUX_HC2_EXEC_LOST && len >= 8 && hc2_test_get_u64(p) == ref;
+        }
+        if (!lost || hc2_test_release(b) < 0) goto out;
+    }
+    where = "accepted START: control uncertainty and resource recovery remain distinct";
+    if (hc2_test_acquire_owner(a) < 0 ||
+        hc2_test_command(commands[0], b, 'R', 'r') < 0)
+        goto out;
+    snprintf(command, sizeof(command), "printf AMBIGUOUS >> '%s'; exec /bin/cat", stdin_file);
+    if (hc2_exec_start(a, 140, "", argv, 3) < 0 ||
+        wait_marker(stdin_file, 5000) < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_ACQUIRE, 0, state) < 0 ||
+        hc2_test_command(commands[0], b, 'F', 'f') < 0 ||
+        hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+        state[2] != LMUX_HC2_OPERATOR_RECOVERY_REQUIRED ||
+        kill(worker, SIGKILL) < 0)
+        goto out;
+    worker = wait_child_pid(sup, worker, 15000);
+    if (worker <= 0 ||
+        hc2_wait_reply(a, 140, &type, p, &len) < 0 || type != LMUX_HC2_ERROR ||
+        len < 8 || lmux_get_le32(p) != LMUX_HC2_E_TARGET_LOST ||
+        !memmem(p + 8, len - 8, "ambiguous", 9) ||
+        wait_ready_layers(control, 1, 15000, status, sizeof(status)) < 0)
+        goto out;
+    {
+        struct stat st;
+        if (stat(stdin_file, &st) < 0 || st.st_size != 9) goto out;
+        long long end = now_ms() + 5000;
+        do {
+            if (hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0) goto out;
+            if (!(lmux_get_le32(state + 4) & LMUX_HC2_BLOCK_CONTROL)) break;
+        } while (now_ms() < end);
+        if ((lmux_get_le32(state + 4) & LMUX_HC2_BLOCK_CONTROL) ||
+            !(lmux_get_le32(state + 4) & LMUX_HC2_BLOCK_UNCLASSIFIED_EXEC))
+            goto out;
+        if (hc2_exec_start(b, 144, "", argv, 3) < 0 ||
+            hc2_expect_error(b, 144, LMUX_HC2_E_BUSY) < 0 ||
+            hc2_test_command(commands[0], b, 'N', 'n') < 0 ||
+            hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+            lmux_get_le32(state + 4) || hc2_test_release(b) < 0)
+            goto out;
+    }
+    where = "SIGKILL of idle owner; authenticated resume cannot inherit new owner's generation";
+    {
+        int info[2], d = -1;
+        uint8_t credential_and_generation[64];
+        if (pipe(info) < 0) goto out;
+        lease_child = fork();
+        if (!lease_child) {
+            close(info[0]); close(a); close(b); close(c); close(commands[0]);
+            int fd = hc2_connect_hello_retry(structured, 3000);
+            if (fd < 0 || hc2_session_request(fd, LMUX_HC2_SESSION_OPEN, 150,
+                                              credential_and_generation) < 0 ||
+                hc2_test_acquire_owner(fd) < 0 ||
+                hc2_test_operator(fd, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0)
+                _exit(93);
+            hc2_test_put_u64(credential_and_generation + 56, hc2_test_get_u64(state + 16));
+            if (write_all(info[1], credential_and_generation, 64) < 0) _exit(94);
+            close(info[1]);
+            for (;;) pause();
+        }
+        close(info[1]);
+        struct pollfd ready = {info[0], POLLIN, 0};
+        int ok = lease_child > 0 && poll(&ready, 1, 3000) == 1 &&
+            read(info[0], credential_and_generation, 64) == 64;
+        close(info[0]);
+        if (!ok || kill(lease_child, SIGKILL) < 0 ||
+            waitpid(lease_child, NULL, 0) != lease_child)
+            goto out;
+        lease_child = -1;
+        if (hc2_test_acquire_owner(b) < 0 ||
+            hc2_test_operator(b, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0)
+            goto out;
+        gen_b = hc2_test_get_u64(state + 16);
+        d = hc2_connect_hello_retry(structured, 3000);
+        if (d < 0) goto out;
+        if (hc2_session_request(d, LMUX_HC2_SESSION_RESUME, 151,
+                                credential_and_generation) < 0 ||
+            hc2_test_operator(d, LMUX_HC2_OPERATOR_STATUS, 0, state) < 0 ||
+            hc2_test_get_u64(state + 16)) {
+            close(d); goto out;
+        }
+        hc2_test_authority(d, hc2_test_get_u64(credential_and_generation + 56));
+        if (hc2_exec_start(d, 152, "", argv, 3) < 0 ||
+            hc2_expect_error(d, 152, LMUX_HC2_E_FENCED) < 0) {
+            close(d); goto out;
+        }
+        /* Even knowing the public current generation does not substitute for
+         * the logical owner identity, on a reused connection slot or fd. */
+        hc2_test_authority(d, gen_b);
+        if (hc2_exec_start(d, 153, "", argv, 3) < 0 ||
+            hc2_expect_error(d, 153, LMUX_HC2_E_FENCED) < 0 ||
+            hc2_session_request(d, LMUX_HC2_SESSION_CLOSE, 154,
+                                credential_and_generation) < 0) {
+            close(d); goto out;
+        }
+        close(d);
+        if (hc2_test_release(b) < 0) goto out;
+    }
+    fprintf(stderr, "operator process PASS: FIFO, safe release, pre/partial dispatch force, "
+                    "stdin fencing, FILE handoff, resume, worker LOST and ambiguous admission\n");
+    rc = 0;
+out:
+    if (rc) fprintf(stderr, "operator process FAIL where=%s type=%u req=%llu len=%u code=%u\n",
+                    where, type, (unsigned long long)req, len,
+                    type == LMUX_HC2_ERROR && len >= 4 ? lmux_get_le32(p) : 0);
+    if (stopped) kill(worker, SIGCONT);
+    stop_pid(lease_child);
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    if (c >= 0) close(c);
+    if (commands[0] >= 0) close(commands[0]);
+    if (commands[1] >= 0) close(commands[1]);
+    stop_pid(host); stop_pid(sup);
+    unlink(carrier); unlink(control); unlink(structured); unlink(console); unlink(file);
+    unlink(marker); unlink(accepted); unlink(stdin_file); unlink(src); unlink(dst); rmdir(dir);
+    return rc;
+}
+
 static int stream_cli_basic_test(void)
 {
     char dir[] = "/tmp/lmux-stream-it-XXXXXX";
@@ -14711,6 +16543,36 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--exec-helper") == 0)
         return exec_helper_main(argc, argv);
     signal(SIGPIPE, SIG_IGN);
+    if (getenv("LMUX_SUP_IT_ONLY_HC2_OPERATOR")) {
+        setenv("LMUX_SUP_IT_OUTER", "1", 1);
+        return structured_operator_test();
+    }
+    if (getenv("LMUX_SUP_IT_ONLY_HC2_FAIRNESS")) {
+        setenv("LMUX_SUP_IT_OUTER", "1", 1);
+        return structured_fairness_test();
+    }
+    if (getenv("LMUX_SUP_IT_ONLY_HC2_PEERCRED")) {
+        if (geteuid() != 0) {
+            fprintf(stderr, "HC2 peercred acceptance BLOCKED: requires root with "
+                    "setuid/setgid privilege in an isolated test environment; no PASS/SKIP\n");
+            return 77;
+        }
+        setenv("LMUX_SUP_IT_OUTER", "1", 1);
+        int rc = structured_session_test(1);
+        fprintf(stderr, "HC2 peercred acceptance %s\n", rc ? "FAIL" : "PASS");
+        return rc;
+    }
+    if (getenv("LMUX_SUP_IT_ONLY_HC2_SESSIONS") ||
+        getenv("LMUX_SUP_IT_ONLY_HC2_RECOVERY")) {
+        setenv("LMUX_SUP_IT_OUTER", "1", 1);
+        return structured_session_test(getenv("LMUX_SUP_IT_ONLY_HC2_SESSIONS") != NULL);
+    }
+    if (getenv("LMUX_SUP_IT_ONLY_HC2_TRANSPORT") ||
+        getenv("LMUX_SUP_IT_ONLY_HC2_MULTI")) {
+        setenv("LMUX_SUP_IT_OUTER", "1", 1);
+        return structured_multi_client_test(
+            getenv("LMUX_SUP_IT_ONLY_HC2_TRANSPORT") != NULL);
+    }
     if (getenv("LMUX_SUP_IT_ONLY_CARRIER_B1"))
         return carrier_manager_standby_without_usb_test() ||
             carrier_manager_usb_without_uart_test() ||
@@ -14918,6 +16780,10 @@ int main(int argc, char **argv)
         outer_deploy_confirm_fault_test(OUTER_FAULT_BOOT_CONFIRM_RESP_BAD_CRC) ||
         outer_deploy_confirm_fault_test(OUTER_FAULT_BOOT_CONFIRM_REQ_BAD_CRC) ||
         private_exec_basic_test() ||
+        structured_session_test(0) ||
+        structured_multi_client_test(0) ||
+        structured_fairness_test() ||
+        structured_operator_test() ||
         structured_control_test() ||
         structured_control_scheduler_test() ||
         structured_lmux_reconnect_test() ||

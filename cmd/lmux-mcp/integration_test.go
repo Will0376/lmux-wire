@@ -271,8 +271,8 @@ func TestMCPProcessIntegration(t *testing.T) {
 	if postCancel["sha256"] != hex.EncodeToString(wantSum[:]) {
 		t.Fatalf("bad post-cancel put: %v", postCancel)
 	}
-	if _, err := os.Stat(filepath.Join(runtime, "current", "session.log")); err != nil {
-		t.Fatalf("journal not discoverable: %v", err)
+	if paths, err := filepath.Glob(filepath.Join(runtime, "instances", "*", "current", "session.log")); err != nil || len(paths) != 1 {
+		t.Fatalf("journal not discoverable: %v %v", paths, err)
 	}
 }
 
@@ -404,10 +404,19 @@ func stopCmd(cmd *exec.Cmd) {
 
 func waitLegacyReady(t *testing.T, path string) {
 	t.Helper()
+	waitLegacyServices(t, path, "__exec", "files", "LMUX/2")
+}
+
+func waitLegacyServices(t *testing.T, path string, fields ...string) {
+	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		txt, err := legacyStatus(path)
-		if err == nil && strings.Contains(txt, "__exec") && strings.Contains(txt, "files") && strings.Contains(txt, "LMUX/2") {
+		ready := err == nil
+		for _, field := range fields {
+			ready = ready && strings.Contains(txt, field)
+		}
+		if ready {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)

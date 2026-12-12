@@ -412,6 +412,8 @@ static void usage(FILE *f)
         "  lmux zeromux install FILE --tty DEVICE --install-dir TARGET_DIR --lmux-carrier TARGET_CARRIER [serial options]\n"
         "  lmux term [-v|--verbose] [--control SOCKET] [--remote-dir DIR] [--channel 1|2] [1|2|SOCKET]\n"
         "  lmux stream [--control SOCKET] -- /absolute/target/program [ARGS...]\n"
+        "  lmux mcp status|unlock [--force] [--control SOCKET]\n"
+        "  lmux mcp recovery list|show RESOURCE_ID [--control SOCKET]\n"
         "  lmux exec SOCKET -- PROGRAM [ARGS...]\n"
         "  lmux put [OPTIONS] HOST_SRC [TARGET_DST]\n"
         "      upload file: HOST -> TARGET\n"
@@ -2062,6 +2064,18 @@ static int stream_parse_one_frame(struct stream_client *c, struct stream_frame *
     n = LMUX_HC2_HEADER_LEN + len;
     if (c->rx_len < n)
         return 0;
+    /* A read can batch several output frames. Do not consume the next one
+     * until its particular sink has room; read admission alone cannot reserve
+     * capacity for the whole batch. Keep exact bytes in the bounded RX buffer. */
+    uint16_t type = lmux_get_le16(c->rx + 6);
+    if (len >= 8 && lmux_get_le64(c->rx + LMUX_HC2_HEADER_LEN) == c->ref) {
+        if (type == LMUX_HC2_EXEC_STDOUT && !c->stdout_closed &&
+            stream_q_space(&c->outq) < len - 8)
+            return 0;
+        if (type == LMUX_HC2_EXEC_STDERR && !c->stderr_closed &&
+            stream_q_space(&c->errq) < len - 8)
+            return 0;
+    }
     fr->type = lmux_get_le16(c->rx + 6);
     fr->flags = lmux_get_le16(c->rx + 8);
     fr->req = lmux_get_le64(c->rx + 12);
@@ -2142,8 +2156,8 @@ static int stream_start_exec(struct stream_client *c, int argc, char **argv)
         fprintf(stderr, "lmux stream: structured control handshake failed\n");
         return -1;
     }
-    if (fr.len < 4 || !(lmux_get_le32(fr.payload) & LMUX_HC2_CAP_EXEC)) {
-        fprintf(stderr, "lmux stream: structured exec unsupported\n");
+    if (fr.len < 4 || !(lmux_get_le32(fr.payload) & LMUX_HC2_CAP_FOREGROUND)) {
+        fprintf(stderr, "lmux stream: independent foreground authority unsupported\n");
         return -1;
     }
     if (stream_put_string(p, sizeof(p), &off, "") < 0 ||
@@ -2158,7 +2172,7 @@ static int stream_start_exec(struct stream_client *c, int argc, char **argv)
         }
     flen = 0;
     if (stream_append_frame(frame, sizeof(frame), &flen,
-                            LMUX_HC2_EXEC_START, c->next_req++,
+                            LMUX_HC2_FOREGROUND_START, c->next_req++,
                             p, (uint32_t)off) < 0 ||
         full_write(c->fd, frame, flen) < 0) {
         fprintf(stderr, "lmux stream: start request failed\n");
@@ -2381,6 +2395,7 @@ static int stream_loop(struct stream_client *c)
         int nfds = 0, hc2_idx = -1, in_idx = -1, out_idx = -1, err_idx = -1;
         int timeout = -1;
         int can_read_hc2 =
+            c->rx_len < sizeof(c->rx) &&
             (c->stdout_closed || stream_q_space(&c->outq) >= STREAM_STDIN_CHUNK) &&
             (c->stderr_closed || stream_q_space(&c->errq) >= STREAM_STDIN_CHUNK);
         int rr, i;
@@ -2633,14 +2648,19 @@ static int cmd_status(int argc, char **argv)
                            "STATUS SUMMARY\n", 1, 0) < 0 ? 1 : 0;
 }
 
-static int carrier_control_request(const char *control, const char *request)
+static int management_control_request(const char *control, const char *request,
+                                      int require_reply)
 {
     int fd = connect_unix(control);
     int saw_error = 0;
     uint8_t prefix[4];
+    uint8_t tail[8] = {0};
     size_t prefix_len = 0;
-    if (fd < 0)
+    if (fd < 0) {
+        if (require_reply)
+            fprintf(stderr, "NOT_CONNECTED: host administrative endpoint unavailable\n");
         return 1;
+    }
     if (full_write(fd, (const uint8_t *)request, strlen(request)) < 0) {
         perror("carrier control write");
         close(fd);
@@ -2651,6 +2671,14 @@ static int carrier_control_request(const char *control, const char *request)
         ssize_t r = read(fd, buf, sizeof(buf));
         if (r > 0) {
             size_t take = (size_t)r;
+            if (require_reply) {
+                if ((size_t)r >= sizeof(tail)) {
+                    memcpy(tail, buf + r - sizeof(tail), sizeof(tail));
+                } else {
+                    memmove(tail, tail + r, sizeof(tail) - (size_t)r);
+                    memcpy(tail + sizeof(tail) - (size_t)r, buf, (size_t)r);
+                }
+            }
             if (take > sizeof(prefix) - prefix_len)
                 take = sizeof(prefix) - prefix_len;
             if (take != 0) {
@@ -2673,7 +2701,63 @@ static int carrier_control_request(const char *control, const char *request)
         break;
     }
     close(fd);
+    if (require_reply && !saw_error &&
+        (prefix_len < sizeof(prefix) || memcmp(tail, "END MCP\n", sizeof(tail)))) {
+        fprintf(stderr, "IO_ERROR: incomplete administrative reply; mutation outcome may be unknown\n");
+        return 1;
+    }
     return saw_error;
+}
+
+static int carrier_control_request(const char *control, const char *request)
+{
+    return management_control_request(control, request, 0);
+}
+
+static int cmd_mcp(int argc, char **argv)
+{
+    const char *control = LMUX_DEFAULT_CONTROL_SOCKET;
+    const char *action = NULL, *resource = NULL;
+    int force = 0;
+    char path[108], request[256];
+    if (argc && !strcmp(argv[0], "status")) {
+        action = "STATUS"; argc--; argv++;
+    } else if (argc && !strcmp(argv[0], "unlock")) {
+        action = "UNLOCK"; argc--; argv++;
+    } else if (argc >= 2 && !strcmp(argv[0], "recovery")) {
+        if (!strcmp(argv[1], "list")) {
+            action = "RECOVERY LIST"; argc -= 2; argv += 2;
+        } else if (argc >= 3 && !strcmp(argv[1], "show")) {
+            action = "RECOVERY SHOW"; resource = argv[2]; argc -= 3; argv += 3;
+        } else if (argc >= 3 && !strcmp(argv[1], "acknowledge")) {
+            action = "RECOVERY ACKNOWLEDGE"; resource = argv[2]; argc -= 3; argv += 3;
+        }
+    }
+    if (!action) goto usage;
+    while (argc) {
+        if (argc >= 2 && !strcmp(argv[0], "--control")) {
+            control = argv[1]; argc -= 2; argv += 2;
+        } else if (!strcmp(argv[0], "--force") && !force &&
+                   (!strcmp(action, "UNLOCK") || !strcmp(action, "RECOVERY ACKNOWLEDGE"))) {
+            force = 1; argc--; argv++;
+        } else goto usage;
+    }
+    if (!strcmp(action, "RECOVERY ACKNOWLEDGE") && !force) goto usage;
+    if (resource) {
+        size_t n = strlen(resource);
+        if (!n || n > 41 || strspn(resource, "0123456789:") != n) goto usage;
+    }
+    if (snprintf(path, sizeof(path), "%s.mcp", control) >= (int)sizeof(path)) goto usage;
+    snprintf(request, sizeof(request), "%s%s%s%s\n", action,
+             resource ? " " : "", resource ? resource : "",
+             !strcmp(action, "UNLOCK") && force ? " FORCE" : "");
+    /* Unlike legacy control_request(), ERR replies must fail scripts. */
+    return management_control_request(path, request, 1);
+usage:
+    fprintf(stderr, "usage: lmux mcp status|unlock [--force] [--control SOCKET]\n"
+            "       lmux mcp recovery list|show RESOURCE_ID [--control SOCKET]\n"
+            "       lmux mcp recovery acknowledge RESOURCE_ID --force\n");
+    return 2;
 }
 
 static int cmd_carrier(int argc, char **argv)
@@ -2933,6 +3017,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "status") == 0)
         return cmd_status(argc - 2, argv + 2);
+    if (strcmp(argv[1], "mcp") == 0)
+        return cmd_mcp(argc - 2, argv + 2);
     if (strcmp(argv[1], "carrier") == 0)
         return cmd_carrier(argc - 2, argv + 2);
     if (strcmp(argv[1], "deploy") == 0)

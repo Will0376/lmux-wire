@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +20,11 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	syscall.Umask(0077)
+	if os.Getenv("LMUX_MCP_RSP_FIXTURE") == "1" {
+		runRSPFixture()
+		return
+	}
 	if os.Getenv("LMUX_MCP_FAKE_GDB") == "1" {
 		fakeMCPGDB()
 		return
@@ -147,6 +153,7 @@ func TestMCPDebugToolLifecycleWithFakeGDB(t *testing.T) {
 	t.Setenv("LMUX_MCP_FAKE_GDB", "1")
 	a := testApp(t)
 	fhc := &mcpFakeHC2{}
+	a.hc = fhc
 	a.debug = debugmgr.NewManager(debugmgr.Config{
 		RuntimeDir:      t.TempDir(),
 		GDBPath:         os.Args[0],
@@ -242,6 +249,7 @@ func TestMCPDebugStartRemoteDebugModes(t *testing.T) {
 	t.Setenv("LMUX_MCP_FAKE_GDB", "1")
 	a := testApp(t)
 	fhc := &mcpFakeHC2{}
+	a.hc = fhc
 	a.debug = debugmgr.NewManager(debugmgr.Config{
 		RuntimeDir:      t.TempDir(),
 		GDBPath:         os.Args[0],
@@ -340,3 +348,21 @@ func mcpOKPayload() []byte {
 	binary.LittleEndian.PutUint32(p, hc2.ErrOK)
 	return p
 }
+
+func (f *mcpFakeHC2) AcquireOperator(context.Context) (hc2.OperatorState, error) {
+	return hc2.OperatorState{SessionState: hc2.OperatorOwner, LeaseGeneration: 1}, nil
+}
+func (f *mcpFakeHC2) OperatorStatus(context.Context) (hc2.OperatorState, error) {
+	return hc2.OperatorState{SessionState: hc2.OperatorOwner, LeaseGeneration: 1}, nil
+}
+func (f *mcpFakeHC2) ReleaseOperator(context.Context, uint64) (hc2.OperatorState, error) {
+	return hc2.OperatorState{}, nil
+}
+func (f *mcpFakeHC2) OperatorMutation(ctx context.Context, generation uint64, typ uint16, p []byte) (hc2.Frame, error) {
+	if generation != 1 {
+		return hc2.Frame{}, fmt.Errorf("FENCED")
+	}
+	return f.Request(ctx, typ, p)
+}
+func (f *mcpFakeHC2) Closed() (bool, error) { return false, nil }
+func (f *mcpFakeHC2) Close() error          { return nil }

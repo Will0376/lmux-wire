@@ -26,6 +26,11 @@ const (
 	TypeClientHello            uint16 = 1
 	TypeServerHello            uint16 = 2
 	TypeError                  uint16 = 3
+	TypeSessionOpen            uint16 = 4
+	TypeSessionResume          uint16 = 5
+	TypeSessionReady           uint16 = 6
+	TypeSessionClose           uint16 = 7
+	TypeSessionClosed          uint16 = 8
 	TypeStatusRequest          uint16 = 10
 	TypeStatusReply            uint16 = 11
 	TypeStatusDetailRequest    uint16 = 12
@@ -61,6 +66,7 @@ const (
 	CapFile          uint32 = 1 << 2
 	CapFileLifecycle uint32 = 1 << 3
 	CapStatusDetail  uint32 = 1 << 4
+	CapSessions      uint32 = 1 << 5
 
 	ErrOK                 uint32 = 0
 	ErrInvalidArgument    uint32 = 1
@@ -74,6 +80,8 @@ const (
 	ErrIO                 uint32 = 9
 	ErrProtocol           uint32 = 10
 	ErrInternal           uint32 = 11
+	ErrSessionLost        uint32 = 12
+	ErrUnauthorized       uint32 = 13
 
 	SigINT  byte = 1
 	SigTERM byte = 2
@@ -303,9 +311,11 @@ type ExecStdinReadyHandler interface {
 }
 
 type Client struct {
-	conn net.Conn
-	br   *bufio.Reader
-	bw   *bufio.Writer
+	conn         net.Conn
+	br           *bufio.Reader
+	bw           *bufio.Writer
+	caps         uint32
+	sessionBound bool
 
 	nextReq atomic.Uint64
 	handler Handler
@@ -318,11 +328,44 @@ type Client struct {
 	err     error
 }
 
+// Session holds a daemon-scoped resume credential in memory only. Keep the same
+// instance across transport connections. Never persist it in journals or tokens.
+// A failed resume never opens a replacement session or retries any operation.
+type Session struct {
+	mu         sync.Mutex
+	credential [56]byte
+	valid      bool
+}
+
+func (*Session) String() string   { return "[HC2 session credential redacted]" }
+func (*Session) GoString() string { return "[HC2 session credential redacted]" }
+
+// SessionLostError means ownership cannot be recovered in this daemon. It is
+// distinct from EOF/transport errors; missing operations still have ambiguous
+// outcomes and must not be automatically started again.
+type SessionLostError struct{ Cause error }
+
+func (e *SessionLostError) Error() string {
+	return "HC2 logical session lost; operation outcomes ambiguous"
+}
+func (e *SessionLostError) Unwrap() error { return e.Cause }
+
 func Dial(ctx context.Context, path string, h Handler) (*Client, uint32, error) {
+	return DialSession(ctx, path, h, &Session{})
+}
+
+// DialSession negotiates sessions if supported, otherwise preserves legacy
+// single-connection behavior. A known session must never fall back to legacy.
+func DialSession(ctx context.Context, path string, h Handler, session *Session) (*Client, uint32, error) {
 	d := net.Dialer{}
 	conn, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, 0, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
 	}
 	c := &Client{
 		conn:    conn,
@@ -346,6 +389,50 @@ func Dial(ctx context.Context, path string, h Handler) (*Client, uint32, error) 
 		return nil, 0, fmt.Errorf("bad server hello")
 	}
 	caps := binary.LittleEndian.Uint32(fr.Payload)
+	c.caps = caps
+	if session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if caps&CapSessions == 0 && session.valid {
+			_ = conn.Close()
+			return nil, caps, &SessionLostError{}
+		}
+		if caps&CapSessions != 0 {
+			typ := TypeSessionOpen
+			var payload []byte
+			if session.valid {
+				typ = TypeSessionResume
+				payload = session.credential[:]
+			}
+			id := c.nextID()
+			if err := c.writeFrame(Frame{Type: typ, RequestID: id, Payload: payload}); err != nil {
+				_ = conn.Close()
+				return nil, caps, err
+			}
+			reply, err := readFrame(c.br)
+			if err != nil {
+				_ = conn.Close()
+				return nil, caps, err
+			}
+			if reply.Type == TypeError {
+				e := DecodeError(reply.Payload)
+				_ = conn.Close()
+				if e.Code == ErrSessionLost {
+					return nil, caps, &SessionLostError{Cause: &e}
+				}
+				return nil, caps, &e
+			}
+			if reply.Type != TypeSessionReady || reply.RequestID != id || len(reply.Payload) != 56 ||
+				(session.valid && !bytes.Equal(reply.Payload, session.credential[:])) {
+				_ = conn.Close()
+				return nil, caps, errors.New("bad HC2 session reply")
+			}
+			copy(session.credential[:], reply.Payload)
+			session.valid = true
+			c.sessionBound = true
+		}
+	}
+	_ = conn.SetDeadline(time.Time{})
 	go c.readLoop()
 	return c, caps, nil
 }

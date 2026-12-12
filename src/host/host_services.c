@@ -270,10 +270,16 @@ void v2_host_init(struct v2_host *h)
     int random_fd;
     memset(h, 0, sizeof(*h));
     h->control_listen_fd = -1;
+    h->admin_listen_fd = -1;
+    for (unsigned slot = 0; slot < V2_HOST_ADMIN_CLIENTS; slot++)
+        h->admin_clients[slot].fd = -1;
     h->control_fd = -1;
     h->carrier_control_fd = -1;
     h->structured_listen_fd = -1;
-    h->structured_fd = -1;
+    for (int slot = 0; slot < V2_HOST_HC2_CLIENTS; slot++)
+        h->hc2_clients[slot].fd = -1;
+    h->hc2_next_serial = 1;
+    h->hc2_session_next = 1;
     h->structured_next_ref = 1;
     random_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (random_fd >= 0) {
@@ -286,6 +292,7 @@ void v2_host_init(struct v2_host *h)
         file_id_seed = ((uint64_t)(uint32_t)getpid() << 32) ^
             (uint64_t)time(NULL) ^ 0x46494c45u;
     h->structured_next_file_op_id = file_id_seed ? file_id_seed : 1;
+    h->hc2_epoch = h->structured_next_file_op_id;
     h->structured_file_fd = -1;
     h->next_req_id = 0;
     h->boot_next_request_id = 1;
@@ -326,9 +333,15 @@ void v2_host_cleanup(struct v2_host *h)
     v2_host_close_fd(&h->control_fd);
     v2_host_close_fd(&h->carrier_control_fd);
     v2_host_close_fd(&h->control_listen_fd);
+    v2_host_close_fd(&h->admin_listen_fd);
+    for (unsigned slot = 0; slot < V2_HOST_ADMIN_CLIENTS; slot++)
+        v2_host_close_fd(&h->admin_clients[slot].fd);
+    if (h->admin_path[0])
+        unlink(h->admin_path);
     if (h->control_path)
         unlink(h->control_path);
-    v2_host_close_fd(&h->structured_fd);
+    for (i = 0; i < V2_HOST_HC2_CLIENTS; i++)
+        v2_host_close_fd(&h->hc2_clients[i].fd);
     v2_host_close_fd(&h->structured_file_fd);
     if (h->structured_file_tmp_path[0])
         unlink(h->structured_file_tmp_path);

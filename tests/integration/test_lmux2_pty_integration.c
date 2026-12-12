@@ -129,6 +129,20 @@ static int write_fifo_when_reader(const char *path, const char *text,
     return -1;
 }
 
+static int open_fifo_when_reader(const char *path, int timeout_ms)
+{
+    long long end = now_ms() + timeout_ms;
+    while (now_ms() < end) {
+        int fd = open(path, O_WRONLY | O_NONBLOCK);
+        if (fd >= 0)
+            return fd;
+        if (errno != ENXIO && errno != EINTR)
+            return -1;
+        usleep(10000);
+    }
+    return -1;
+}
+
 static int file_equals(const char *path, const char *want)
 {
     char buf[64];
@@ -458,9 +472,16 @@ static int wait_console_stream_after(const char *control, const char *service,
             status_u64_after(buf, "local_conn=", &conn) == 0 &&
             status_service_last_stream(buf, service, &stream) == 0 &&
             conn == want_conn && stream > prev_stream) {
-            if (out_stream)
-                *out_stream = stream;
-            return 0;
+            char opened[96];
+            const char *streams = strstr(buf, "\nstreams:\n");
+            /* last_stream is assigned when OPEN is SENT, not acknowledged.
+             * Only OPEN proves the target attach callback has completed. */
+            snprintf(opened, sizeof(opened), "  id=%llu state=OPEN ", stream);
+            if (streams && strstr(streams, opened)) {
+                if (out_stream)
+                    *out_stream = stream;
+                return 0;
+            }
         }
         last_conn = conn;
         last_stream = stream;
@@ -491,6 +512,11 @@ static int reconnect_console_expect(const char *path, const char *control,
     long long end = now_ms() + timeout_ms;
     if (cap)
         out[0] = 0;
+    /* A new OPEN can overtake the old stream's queued CLOSE. The target
+     * correctly refuses simultaneous PTY attachments; await its close ACK
+     * before testing sequential detach/attach, within the original deadline. */
+    if (wait_console_detached(control, *stream, timeout_ms) < 0)
+        return -1;
     while (now_ms() < end) {
         int fd;
         int rem = (int)(end - now_ms());
@@ -597,16 +623,23 @@ static int integration_test(void)
     char shell_script[512];
     char arg1[512], arg1_dup[512], arg1_conflict[512], arg2[512];
     pid_t target = -1, host = -1;
-    int fd1 = -1, fd2 = -1, rc = 1;
+    int fd1 = -1, fd2 = -1, fifo_writer = -1, rc = 1;
     int host_fd_base = -1, target_fd_base = -1;
     unsigned long long initial_conn = 0;
     unsigned long long console1_stream = 0;
     unsigned long long console2_stream = 0;
     long pid1 = -1, pid1_after = -1, pid2 = -1, pid1_respawn = -1;
     char out[65536], status[16384], cmd[1024];
-    int have_busybox;
+    const char *busybox = getenv("LMUX_TEST_BUSYBOX");
     const char *where = "setup";
 
+    if (!busybox || !busybox[0])
+        busybox = "/usr/bin/busybox";
+    if (access(busybox, X_OK) < 0) {
+        fprintf(stderr, "BLOCKED: PTY editor assertions require BusyBox ash; "
+                        "set LMUX_TEST_BUSYBOX to an executable host BusyBox\n");
+        return 77;
+    }
     if (!mkdtemp(dir))
         return fail("mkdtemp");
     snprintf(carrier, sizeof(carrier), "%s/carrier.sock", dir);
@@ -625,10 +658,11 @@ static int integration_test(void)
     snprintf(overflow_started, sizeof(overflow_started), "%s/overflow.started", dir);
     snprintf(overflow_done, sizeof(overflow_done), "%s/overflow.done", dir);
     snprintf(raw_file, sizeof(raw_file), "%s/raw.bytes", dir);
-    have_busybox = access("/usr/bin/busybox", X_OK) == 0;
+    /* Production intentionally recognizes ash's editor termios, not generic
+     * dash/Bash state. Keep this fixture honest about its dependency. */
     snprintf(shell_script, sizeof(shell_script),
-             "#!/bin/sh\nPS1='LMUX_TEST_PROMPT> '\nexport PS1\nexec %s sh -i\n",
-             have_busybox ? "/usr/bin/busybox" : "/bin/sh");
+             "#!/bin/sh\nPS1='LMUX_TEST_PROMPT> '\nexport PS1\nexec '%s' sh -i\n",
+             busybox);
     if (write_text_file(shell1, shell_script, 0700) < 0 ||
         write_text_file(shell2, shell_script, 0700) < 0 ||
         mkfifo(detached_fifo, 0600) < 0 ||
@@ -771,19 +805,33 @@ static int integration_test(void)
              "printf '%%s_END\\n' \"$UX_BOUNDARY_VALUE\"\n",
              boundary_started, boundary_fifo);
     if (write_all(fd1, cmd, strlen(cmd)) < 0 ||
-        wait_path_exists(boundary_started, 5000) < 0)
+        wait_path_exists(boundary_started, 5000) < 0 ||
+        (fifo_writer = open_fifo_when_reader(boundary_fifo, 5000)) < 0)
         goto out;
+    /* A real FIFO reader rendezvous proves shell command execution, not
+     * command echo. Keep the writer open WITHOUT data/EOF across attach:
+     * otherwise read may finish before target STREAM_OPEN is processed. */
     close(fd1);
     fd1 = -1;
     if (wait_console_detached(control, console1_stream, 5000) < 0 ||
         (fd1 = wait_connect(c1, 5000)) < 0 ||
-        write_fifo_when_reader(boundary_fifo, "BOUNDARY_OUTPUT_TOKEN\n", 5000) < 0 ||
         wait_console_stream_after(control, "console1", initial_conn,
-                                  console1_stream, 5000,
-                                  &console1_stream) < 0 ||
-        read_until(fd1, "BOUNDARY_OUTPUT_TOKEN_END", out, sizeof(out), 5000) < 0 ||
-        substring_count(out, "BOUNDARY_OUTPUT_TOKEN\r\n") != 1) {
+                                   console1_stream, 5000,
+                                   &console1_stream) < 0 ||
+        write_all(fifo_writer, "BOUNDARY_OUTPUT_TOKEN\n",
+                  strlen("BOUNDARY_OUTPUT_TOKEN\n")) < 0 ||
+        read_until(fd1, "BOUNDARY_OUTPUT_TOKEN_END\r\nLMUX_TEST_PROMPT> ",
+                   out, sizeof(out), 5000) < 0 ||
+        substring_count(out, "BOUNDARY_OUTPUT_TOKEN\r\n") != 1 ||
+        substring_count(out, "BOUNDARY_OUTPUT_TOKEN_END\r\n") != 1 ||
+        strstr(out, "^C") != NULL) {
         dump_excerpt("builtin attach boundary", out);
+        goto out;
+    }
+    close(fifo_writer);
+    fifo_writer = -1;
+    if (getenv("LMUX_PTY_IT_ONLY_BUILTIN")) {
+        rc = 0;
         goto out;
     }
 
@@ -884,6 +932,9 @@ static int integration_test(void)
 
     where = "detach preserves shell";
     close(fd1);
+    fd1 = -1;
+    if (wait_console_detached(control, console1_stream, 5000) < 0)
+        goto out;
     fd1 = wait_connect(c1, 5000);
     if (fd1 < 0)
         goto out;
@@ -899,6 +950,9 @@ static int integration_test(void)
 
     where = "monotonic console stream ids";
     close(fd1);
+    fd1 = -1;
+    if (wait_console_detached(control, console1_stream, 5000) < 0)
+        goto out;
     fd1 = wait_connect(c1, 5000);
     if (fd1 < 0 ||
         wait_console_stream_after(control, "console1", initial_conn,
@@ -908,6 +962,9 @@ static int integration_test(void)
         parse_pid_marker(out, "PID1E:") != pid1 || !strstr(out, ":alive"))
         goto out;
     close(fd1);
+    fd1 = -1;
+    if (wait_console_detached(control, console1_stream, 5000) < 0)
+        goto out;
     fd1 = wait_connect(c1, 5000);
     if (fd1 < 0 ||
         wait_console_stream_after(control, "console1", initial_conn,
@@ -1105,9 +1162,26 @@ static int integration_test(void)
     if (write_all(fd1, "exit\n", 5) < 0)
         goto out;
     {
-        int ev = wait_fd_event(fd1, POLLHUP | POLLERR | POLLNVAL, 3000);
-        if (!(ev & (POLLHUP | POLLERR | POLLNVAL))) {
-            fprintf(stderr, "respawn: no HUP, events=0x%x\n", ev);
+        /* The host endpoint preserves half-close semantics. Read EOF is the
+         * authoritative output close; POLLHUP need not appear while our own
+         * write half is still open. Drain the final echo before closing it. */
+        int eof = 0;
+        long long end = now_ms() + 3000;
+        while (!eof && now_ms() < end) {
+            int ev = wait_fd_event(fd1, POLLIN | POLLHUP | POLLERR | POLLNVAL, 100);
+            if (ev & (POLLIN | POLLHUP)) {
+                char tail[256];
+                ssize_t n = read(fd1, tail, sizeof(tail));
+                if (!n)
+                    eof = 1;
+                else if (n < 0 && errno != EINTR && errno != EAGAIN &&
+                         errno != EWOULDBLOCK)
+                    break;
+            } else if (ev & (POLLERR | POLLNVAL))
+                break;
+        }
+        if (!eof) {
+            fprintf(stderr, "respawn: no output EOF\n");
             goto out;
         }
     }
@@ -1143,11 +1217,13 @@ out:
         fprintf(stderr, "where: %s\n", where);
     if (fd1 >= 0) close(fd1);
     if (fd2 >= 0) close(fd2);
+    if (fifo_writer >= 0) close(fifo_writer);
     stop_child(host);
     stop_child(target);
     unlink(carrier); unlink(c1); unlink(c2); unlink(c1_bad); unlink(control);
     unlink(shell1); unlink(shell2); unlink(partial_flag); unlink(detached_fifo); unlink(detached_done);
     unlink(boundary_fifo); unlink(boundary_started); unlink(overflow_started); unlink(overflow_done); unlink(raw_file);
+    unlink(builtin_release);
     rmdir(dir);
     return rc ? fail(where) : 0;
 }

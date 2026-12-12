@@ -71,28 +71,48 @@ Default layout:
 
 ```text
 $XDG_RUNTIME_DIR/lmux/mcp/
-  owner.lock
-  current -> sessions/session-<id>
-  sessions/
-    session-<id>/
-      session.log
-      session.log.1
-      command-<token>.transcript
+  .instances.lock
+  instances/
+    <random-instance-id>/
+      instance.lock
+      current -> sessions/session-<id>
+      sessions/
+        session-<id>/
+          session.log
+          session.log.1
+          command-<token>.transcript
+      debug/
+        <debug-token>.sock
 ```
 
 `session.log` is JSON Lines and can be watched with:
 
 ```sh
-tail -F "$XDG_RUNTIME_DIR/lmux/mcp/current/session.log"
+tail -F "$XDG_RUNTIME_DIR"/lmux/mcp/instances/*/current/session.log
 ```
 
 The journal is not a control interface and is not the source of MCP cursors.
+The configured directory is a current-UID private shared **base**. Each process
+gets a new instance and HC2 logical session; it does not acquire operator on
+startup. Read-only tools work in standby. Mutations explicitly join the daemon
+operator FIFO and may return bounded WAITING/BUSY without executing the operation.
+See [M3.2 runtime policy](mcp-runtime.md) for security, legacy-layout preservation,
+the 64-instance retention limit/offline archival, and GDB-local lifecycle.
 
 If `XDG_RUNTIME_DIR` is not set, pass `--runtime-dir PATH` or set
 `LMUX_MCP_RUNTIME_DIR`. `lmux-mcp` does not fall back to `/run/lmux/mcp`, because
 that path is system-owned on normal hosts and would require sudo.
 
 ## Tools
+
+Host-side administrative observation and revoke use `lmux mcp status`,
+`lmux mcp unlock [--force]` and `lmux mcp recovery list|show EPOCH:REF`.
+These are C CLI commands, not MCP tools or HC2 privileges.
+`lmux mcp recovery acknowledge EPOCH:REF --force` now safely retires settled,
+fenced recovery resources, preserving UNKNOWN evidence rather than claiming
+target termination. `lmux stream` uses independent foreground authority and the
+same critical/recovery gates without holding an MCP lease.
+See the [administrative security/recovery contract](mcp-admin.md).
 
 Implemented tools:
 
@@ -239,6 +259,13 @@ carrier alone never restarts the command.
 Debug tools are documented in [debugging.md](debugging.md). They use a host GDB
 process plus a target `gdbserver stdio` structured EXEC and are separate from
 normal command sessions, while sharing the same target EXEC capacity.
+
+M3.3 classifies `command_start` as ORDINARY: a RUNNING command alone no longer
+holds the operator lease. Ownership stays with its original logical session;
+later stdin/signal/release still require a fresh current operator admission.
+Debug START instead registers an atomic managed critical pin. Unknown legacy
+START stays conservative. This trusts the local caller's semantic intent; it
+does not identify GDB by argv. See [debug authority](mcp-debug-authority.md).
 
 ## Retention
 

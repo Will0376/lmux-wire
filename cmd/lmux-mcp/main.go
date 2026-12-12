@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	debugmgr "lmux/internal/debug"
@@ -32,13 +34,19 @@ type app struct {
 	debug       *debugmgr.Manager
 	debugConfig debugmgr.Config
 
-	mu            sync.Mutex
-	hc            *hc2.Client
-	caps          uint32
-	execRefs      map[uint64]string
-	fileJournaled map[uint64]byte
-	fileStarted   map[uint64]bool
-	fileNotify    chan struct{}
+	mu              sync.Mutex
+	hc              controlClient
+	hcSession       hc2.Session
+	connectMu       sync.Mutex
+	operatorMu      sync.Mutex
+	leaseGeneration uint64
+	operatorWaiting bool
+	closing         bool
+	caps            uint32
+	execRefs        map[uint64]string
+	fileJournaled   map[uint64]byte
+	fileStarted     map[uint64]bool
+	fileNotify      chan struct{}
 }
 
 func main() {
@@ -47,7 +55,7 @@ func main() {
 	var maxDebugSessions, gdbRemoteTimeout int
 	var showVersion bool
 	flag.StringVar(&controlPath, "control", envDefault("LMUX_MCP_CONTROL", "/run/lmux/control-v2.sock"), "lmuxd structured control socket")
-	flag.StringVar(&runtimeDir, "runtime-dir", envDefault("LMUX_MCP_RUNTIME_DIR", ""), "lmux-mcp runtime directory (default: $XDG_RUNTIME_DIR/lmux/mcp)")
+	flag.StringVar(&runtimeDir, "runtime-dir", envDefault("LMUX_MCP_RUNTIME_DIR", ""), "private-UID shared runtime base (default: $XDG_RUNTIME_DIR/lmux/mcp)")
 	flag.StringVar(&runtimeDir, "runtime", envDefault("LMUX_MCP_RUNTIME_DIR", ""), "alias for --runtime-dir")
 	flag.StringVar(&gdbPath, "gdb", envDefault("LMUX_MCP_GDB", ""), "host GDB executable for debug tools")
 	flag.StringVar(&targetGDBServer, "target-gdbserver", envDefault("LMUX_MCP_TARGET_GDBSERVER", ""), "absolute target gdbserver path for debug tools")
@@ -74,13 +82,16 @@ func main() {
 		os.Exit(1)
 	}
 	a.session = s
-	a.debugConfig.RuntimeDir = a.manager.RuntimeDir
+	a.debugConfig.RuntimeDir = a.manager.PrivateDir
 	defer a.close()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
 	if err := a.ensureControl(context.Background()); err != nil {
 		s.Journal("ERROR", map[string]any{"message": err.Error()})
 	}
 	server := newMCPServer(a)
-	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil && !errors.Is(err, io.EOF) {
+	go a.maintainOperator(ctx)
+	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "lmux-mcp: %v\n", err)
 	}
 	s.Journal("SESSION_DISCONNECT", nil)
@@ -88,12 +99,16 @@ func main() {
 
 func (a *app) close() {
 	a.mu.Lock()
+	a.closing = true
 	debug := a.debug
+	c := a.hc
 	a.mu.Unlock()
 	if debug != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		debug.StopAll(ctx)
-		cancel()
+		debug.CloseLocal()
+	}
+	if c != nil {
+		_ = a.releaseOperator(c)
+		_ = c.Close()
 	}
 	a.manager.Close()
 }
@@ -206,7 +221,13 @@ func presentDebugMemoryRead(result debugmgr.MemoryReadResult, format string) (ma
 }
 
 func (a *app) ensureControl(ctx context.Context) error {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
 	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		return errors.New("MCP runtime shutting down")
+	}
 	if a.hc != nil {
 		closed, _ := a.hc.Closed()
 		if !closed {
@@ -215,15 +236,22 @@ func (a *app) ensureControl(ctx context.Context) error {
 		}
 		a.hc = nil
 		a.caps = 0
+		a.leaseGeneration = 0
+		a.operatorWaiting = false
 	}
 	a.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	c, caps, err := hc2.Dial(cctx, a.controlPath, a)
+	c, caps, err := hc2.DialSession(cctx, a.controlPath, a, &a.hcSession)
 	if err != nil {
 		return err
 	}
 	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		_ = c.Close()
+		return errors.New("MCP runtime shutting down")
+	}
 	a.hc = c
 	a.caps = caps
 	if a.debug == nil {
@@ -231,16 +259,16 @@ func (a *app) ensureControl(ctx context.Context) error {
 			_, total := a.session.ActiveCommandCounts()
 			return total
 		}
-		a.debug = debugmgr.NewManager(a.debugConfig, c, a.session.Journal)
+		a.debug = debugmgr.NewManager(a.debugConfig, operatorTransport{a, c}, a.session.Journal)
 	} else {
-		a.debug.SetHC(c)
+		a.debug.SetHC(operatorTransport{a, c})
 	}
 	a.mu.Unlock()
 	a.session.Journal("LMUX_CONNECTED", map[string]any{"control": a.controlPath})
 	return nil
 }
 
-func (a *app) client() (*hc2.Client, uint32, error) {
+func (a *app) client() (controlClient, uint32, error) {
 	if err := a.ensureControl(context.Background()); err != nil {
 		return nil, 0, err
 	}
@@ -450,7 +478,7 @@ func newMCPServer(a *app) *mcp.Server {
 	return server
 }
 
-func (a *app) callTool(ctx context.Context, name string, args json.RawMessage) (any, error) {
+func (a *app) dispatchTool(ctx context.Context, name string, args json.RawMessage) (any, error) {
 	switch name {
 	case "lmux_status":
 		return a.toolStatus()
@@ -900,7 +928,7 @@ func (a *app) toolStatus() (any, error) {
 	return st, nil
 }
 
-func (a *app) requestLegacyStatus() (hc2.Status, *hc2.Client, uint32, error) {
+func (a *app) requestLegacyStatus() (hc2.Status, controlClient, uint32, error) {
 	c, caps, err := a.client()
 	if err != nil {
 		return hc2.Status{}, nil, 0, err
@@ -1043,7 +1071,14 @@ func (a *app) toolCommandStart(argv []string, cwd string, kind string) (any, err
 	defer cancel()
 	var fr hc2.Frame
 	for {
-		fr, err = c.Request(ctx, hc2.TypeExecStart, p)
+		classified, encodeErr := hc2.ClassifiedStartPayload(hc2.ExecOrdinary, [16]byte{}, p)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		if caps&hc2.CapClassifiedExec == 0 {
+			return nil, errors.New("classified EXEC capability required")
+		}
+		fr, err = a.mutationRequest(ctx, c, hc2.TypeExecStartClassified, classified)
 		if err == nil {
 			break
 		}
@@ -1073,6 +1108,7 @@ func (a *app) toolCommandStart(argv []string, cwd string, kind string) (any, err
 	a.execRefs[st.Ref] = cmd.Token
 	a.mu.Unlock()
 	_ = a.session.UpdateState(cmd.Token, st)
+	cmd, _ = a.session.Command(cmd.Token)
 	return map[string]any{"command_token": cmd.Token, "initial_cursor": a.session.InitialCursor(), "state": cmd.State, "kind": cmd.Kind}, nil
 }
 
@@ -1113,6 +1149,9 @@ func (a *app) toolDebugList() (any, error) {
 
 func (a *app) toolDebugStatus(token string) (any, error) {
 	return a.withDebug(token, func(s *debugmgr.Session) (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		s.RefreshAuthority(ctx)
 		return s.Status(), nil
 	})
 }
@@ -1142,7 +1181,10 @@ func (a *app) toolCommandStatus(token string) (any, error) {
 			_, _ = c.Request(ctx, hc2.TypeExecStatus, hc2.U64Payload(cmd.ExecRef))
 		}
 	}
-	cmd, _ = a.session.Command(token)
+	cmd, ok = a.session.Command(token)
+	if !ok {
+		return nil, errors.New("NOT_FOUND")
+	}
 	return mcpapp.CommandStatus(cmd), nil
 }
 
@@ -1154,7 +1196,10 @@ func (a *app) toolCommandRead(token, cursor string, maxBytes, maxEvents int) (an
 		}
 		return nil, err
 	}
-	cmd, _ := a.session.Command(token)
+	cmd, ok := a.session.Command(token)
+	if !ok {
+		return nil, errors.New("NOT_FOUND")
+	}
 	return map[string]any{"items": items, "next_cursor": next, "at_end": atEnd, "status": mcpapp.CommandStatus(cmd)}, nil
 }
 
@@ -1183,7 +1228,7 @@ func (a *app) toolCommandWriteStdin(token, text, b64 string) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := c.Request(ctx, hc2.TypeExecStdinData, p); err != nil {
+	if _, err := a.mutationRequest(ctx, c, hc2.TypeExecStdinData, p); err != nil {
 		return nil, err
 	}
 	a.session.Journal("COMMAND_STDIN_WRITE", map[string]any{"cmd": token, "bytes": len(data)})
@@ -1201,7 +1246,7 @@ func (a *app) toolCommandCloseStdin(token string) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := c.Request(ctx, hc2.TypeExecStdinClose, hc2.U64Payload(cmd.ExecRef)); err != nil {
+	if _, err := a.mutationRequest(ctx, c, hc2.TypeExecStdinClose, hc2.U64Payload(cmd.ExecRef)); err != nil {
 		return nil, err
 	}
 	a.session.Journal("COMMAND_STDIN_CLOSE", map[string]any{"cmd": token})
@@ -1232,7 +1277,7 @@ func (a *app) toolCommandSignal(token, sig string) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := c.Request(ctx, hc2.TypeExecSignal, hc2.SignalPayload(cmd.ExecRef, s)); err != nil {
+	if _, err := a.mutationRequest(ctx, c, hc2.TypeExecSignal, hc2.SignalPayload(cmd.ExecRef, s)); err != nil {
 		return nil, err
 	}
 	a.session.Journal("COMMAND_SIGNAL", map[string]any{"cmd": token, "signal": strings.ToUpper(sig)})
@@ -1247,8 +1292,13 @@ func (a *app) toolCommandRelease(token string) (any, error) {
 	if cmd.ExecRef != 0 && cmd.State != "LOST" {
 		if c, _, err := a.client(); err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = c.Request(ctx, hc2.TypeExecRelease, hc2.U64Payload(cmd.ExecRef))
+			_, err := a.mutationRequest(ctx, c, hc2.TypeExecRelease, hc2.U64Payload(cmd.ExecRef))
 			cancel()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, err
 		}
 	}
 	a.mu.Lock()
@@ -1307,7 +1357,7 @@ func (a *app) startFileOperation(ctx context.Context, typ uint16, a0, a1, reques
 	a.session.Journal(event, map[string]any{"path0": a0, "path1": a1, "request_token": requestToken})
 	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	fr, err := c.Request(requestCtx, requestType, p)
+	fr, err := a.mutationRequest(requestCtx, c, requestType, p)
 	if err != nil {
 		return hc2.FileOperation{}, fmt.Errorf("FILE START outcome may be ambiguous; recover with request_token %q and do not retry with a new token: %w", requestToken, err)
 	}
@@ -1423,7 +1473,12 @@ func (a *app) requestFileOperation(ctx context.Context, typ uint16, opID uint64,
 			return hc2.FileOperation{}, err
 		}
 		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		fr, err := c.Request(requestCtx, typ, hc2.U64Payload(opID))
+		var fr hc2.Frame
+		if mutationType(typ) {
+			fr, err = a.mutationRequest(requestCtx, c, typ, hc2.U64Payload(opID))
+		} else {
+			fr, err = c.Request(requestCtx, typ, hc2.U64Payload(opID))
+		}
 		cancel()
 		if err != nil {
 			lastErr = err

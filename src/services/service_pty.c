@@ -391,7 +391,11 @@ void v2_pty_collect_tx(struct lmux2_conn *conn, struct v2_service *s)
         }
         if (r == 0)
             return;
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        /* No slave is open yet in the fork-to-open interval. EIO is the
+         * read-side equivalent of the startup POLLHUP handled by runtime:
+         * only the HUP/reap path may decide that the child really exited. */
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
+            errno == EIO)
             return;
         if (s->active_stream_id) {
             (void)lmux2_close_stream(conn, s->active_stream_id);

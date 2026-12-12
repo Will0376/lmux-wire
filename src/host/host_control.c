@@ -532,7 +532,7 @@ int v2_host_control_start(struct v2_host *h)
     if (!h->control_path)
         return 0;
     h->control_listen_fd = v2_host_create_listener(h->control_path, &(int){0});
-    return h->control_listen_fd < 0 ? -1 : 0;
+    return h->control_listen_fd < 0 ? -1 : v2_host_admin_start(h);
 }
 
 void v2_host_control_accept(struct v2_host *h)
@@ -871,6 +871,22 @@ static void write_structured_exec_diagnostics(struct v2_host *h)
                    h->structured_control_autopolls,
                    h->structured_control_retirements,
                    h->structured_control_retire_wait_ticks);
+    control_printf(h, "hc2_scheduler: round=%u exec_data_next=%u internal_turn=%s\n",
+                   h->hc2_round, h->structured_exec_data_next,
+                   yesno(h->structured_internal_turn));
+    control_printf(h, "operator: state=%u owner=%llu generation=%llu waiters=%u guards=%u blockers=0x%x recovery=0x%x\n",
+                   h->operator.state, (unsigned long long)h->operator.owner,
+                   (unsigned long long)h->operator.generation, h->operator.wait_len,
+                   h->operator.guards, v2_host_operator_blockers(h, h->operator.owner),
+                   v2_host_operator_recovery(h));
+    for (unsigned i = 0; i < V2_HOST_HC2_CLIENTS; i++) {
+        const struct v2_hc2_client *c = &h->hc2_clients[i];
+        if (c->fd >= 0)
+            control_printf(h,
+                           "hc2_client: slot=%u serial=%llu rx=%zu tx=%zu reserved=%zu\n",
+                           i, (unsigned long long)c->key.serial, c->rx_len,
+                           c->tx_len - c->tx_pos, c->reserved);
+    }
 }
 
 static void write_flow_diagnostics(struct v2_host *h,
@@ -2072,7 +2088,8 @@ static void exec_finish_done_remote(struct v2_app *a, struct v2_host *h)
 static void exec_finish_simple(struct v2_app *a, struct v2_host *h)
 {
     exec_close_lmux_streams(a, h);
-    v2_host_close_fd(&h->control_fd);
+    if (!h->exec_structured)
+        v2_host_close_fd(&h->control_fd);
     exec_clear(h);
 }
 
@@ -2115,6 +2132,13 @@ static int exec_queue_structured_state(struct v2_host *h, uint16_t frame_type,
     lmux_put_le16(p + 18, errnum);
     lmux_put_le32(p + 20, exit_code);
     lmux_put_le32(p + 24, term_signal);
+    if (se && se->stdin_fenced) flags |= 16u;
+    if (se && se->stdin_error) flags |= 32u;
+    if (se && se->control_ambiguous) flags |= 64u;
+    if (se && se->exec_class == LMUX_HC2_EXEC_DEBUG) flags |= 256u;
+    if (se && se->debug_state == LMUX_HC2_DEBUG_QUARANTINED) flags |= 512u;
+    if (se && se->debug_state == LMUX_HC2_DEBUG_RESOLVED) flags |= 1024u;
+    if (se && se->recovery_required) flags |= 128u;
     lmux_put_le32(p + 28, flags);
     if (payload_len >= 64) {
         memcpy(p + 32, payload + 16, 48);
@@ -2190,6 +2214,9 @@ static void exec_handle_record(struct v2_app *a, struct v2_host *h,
     uint64_t op_req = h->structured_control_op.request_id;
     enum v2_host_structured_control_kind op_kind =
         h->structured_control_op.kind;
+    if (se && (r->type == V2_EXEC_REC_ERROR || r->type == V2_EXEC_REC_START_REPLY ||
+               r->type == V2_EXEC_REC_STATUS_REPLY))
+        se->control_ambiguous = 0; /* correlated authoritative control result */
     if (r->type == V2_EXEC_REC_INFO_REPLY && r->status == V2_EXEC_OK &&
         r->length >= 8 && h->exec_structured &&
         h->exec_phase == EXEC_MODE_INFO_ONCE) {
@@ -2203,7 +2230,8 @@ static void exec_handle_record(struct v2_app *a, struct v2_host *h,
             uint32_t code = r->status == V2_EXEC_E_NOT_FOUND ?
                 LMUX_HC2_E_NOT_FOUND : (r->status == V2_EXEC_E_BUSY ?
                 LMUX_HC2_E_BUSY : LMUX_HC2_E_INTERNAL);
-            if (r->status == V2_EXEC_E_NOT_FOUND && se && op_req == 0) {
+            if (r->status == V2_EXEC_E_NOT_FOUND && se &&
+                h->structured_control_op.internal) {
                 uint8_t lost[12];
                 lmux_put_le64(lost, se->ref);
                 lmux_put_le32(lost + 8, LMUX_HC2_E_STALE_TARGET);
@@ -2211,6 +2239,9 @@ static void exec_handle_record(struct v2_app *a, struct v2_host *h,
                                                           0, lost, sizeof(lost));
                 se->lost = 1;
                 se->active = 0;
+                if (se->exec_class == LMUX_HC2_EXEC_DEBUG &&
+                    se->exec_id && se->incarnation == h->structured_known_exec_incarnation)
+                    se->process_terminal = 1; /* authoritative absence, same worker */
                 exec_close_lmux_streams(a, h);
                 exec_clear(h);
                 return;
@@ -2224,6 +2255,8 @@ static void exec_handle_record(struct v2_app *a, struct v2_host *h,
             if (op_kind == V2_HC2_CTL_START && se) {
                 se->active = 0;
                 se->done = 1;
+                se->process_terminal = 1;
+                se->recovery_required = 0;
             }
             exec_close_lmux_streams(a, h);
             exec_clear(h);
@@ -2243,11 +2276,25 @@ static void exec_handle_record(struct v2_app *a, struct v2_host *h,
         uint16_t errnum = lmux_get_le16(r->payload + 2);
         uint32_t exit_code = lmux_get_le32(r->payload + 4);
         uint32_t term_signal = lmux_get_le32(r->payload + 8);
+        if (se && (state == V2_EXEC_STATUS_EXITED_DRAINING || exec_status_done(state))) {
+            se->process_terminal = 1;
+            se->recovery_required = 0;
+            se->final_state = state;
+            se->final_fail = fail;
+            se->final_errno = errnum;
+            se->final_exit_code = exit_code;
+            se->final_term_signal = term_signal;
+            se->final_payload_len = r->length > sizeof(se->final_payload) ?
+                sizeof(se->final_payload) : r->length;
+            memcpy(se->final_payload, r->payload, se->final_payload_len);
+        }
         h->exec_status_pending = 0;
         if (r->type == V2_EXEC_REC_START_REPLY) {
             h->exec_id = r->exec_id;
             if (se) {
                 se->exec_id = r->exec_id;
+                if (se->debug_state == LMUX_HC2_DEBUG_STARTING)
+                    se->debug_state = LMUX_HC2_DEBUG_ACTIVE;
                 se->status_pending = 0;
                 se->next_status_ms = v2_now_ms() +
                     V2_HOST_STRUCTURED_EXEC_POLL_MS;
@@ -2288,7 +2335,27 @@ static void exec_handle_record(struct v2_app *a, struct v2_host *h,
             if (se)
                 se->status_pending = 0;
             if (se && exec_status_done(state)) {
+                /* An explicit STATUS/ATTACH has its own request id, distinct
+                 * from the START id used by the deferred terminal event. */
+                if (op_req && !h->structured_control_op.internal) {
+                    if (v2_host_structured_exec_outputs_drained(a, se))
+                        (void)exec_queue_structured_state(h, LMUX_HC2_EXEC_STATE,
+                                                          op_req, state, fail,
+                                                          errnum, exit_code, term_signal,
+                                                          r->payload, r->length);
+                    else {
+                        const char msg[] = "terminal output drain pending";
+                        uint8_t p[8 + sizeof(msg) - 1];
+                        lmux_put_le32(p, LMUX_HC2_E_BUSY);
+                        lmux_put_le32(p + 4, sizeof(msg) - 1);
+                        memcpy(p + 8, msg, sizeof(msg) - 1);
+                        (void)v2_host_structured_queue_exec_frame(h, LMUX_HC2_ERROR,
+                                                                  op_req, p, sizeof(p));
+                    }
+                }
                 se->final_pending = 1;
+                if (se->owner_session || se->authority.session)
+                    se->done = 1; /* terminal history survives notification loss */
                 se->final_state = state;
                 se->final_fail = fail;
                 se->final_errno = errnum;
@@ -2394,6 +2461,12 @@ static void exec_drain_control_rx(struct v2_app *a, struct v2_host *h)
 
 static void exec_pump_control_tx(struct v2_app *a, struct v2_host *h)
 {
+    if (!v2_host_structured_control_allowed(h)) {
+        v2_host_structured_control_fenced(h);
+        exec_close_lmux_streams(a, h);
+        exec_clear(h);
+        return;
+    }
     if (!h->exec_control_stream ||
         !v2_runtime_stream_is_open(a, h->exec_control_stream))
         return;
@@ -2405,6 +2478,14 @@ static void exec_pump_control_tx(struct v2_app *a, struct v2_host *h)
         if (!w)
             break;
         h->exec_ctl_out_pos += w;
+        if (h->exec_structured) {
+            h->structured_control_op.dispatched += w;
+            if (h->structured_control_op.kind == V2_HC2_CTL_START)
+                for (unsigned i = 0; i < V2_HOST_STRUCTURED_MAX_EXECS; i++)
+                    if (h->structured_execs[i].used &&
+                        h->structured_execs[i].ref == h->structured_control_op.ref)
+                        h->structured_execs[i].start_dispatched += w;
+        }
     }
     if (h->exec_ctl_out_pos == h->exec_ctl_out_len)
         h->exec_ctl_out_pos = h->exec_ctl_out_len = 0;
@@ -2486,6 +2567,12 @@ static void exec_tick(struct v2_app *a, struct v2_host *h,
     }
     if (!h->exec_active)
         return;
+    if (!v2_host_structured_control_allowed(h)) {
+        v2_host_structured_control_fenced(h);
+        exec_close_lmux_streams(a, h);
+        exec_clear(h);
+        return;
+    }
     if (!v2_runtime_lmux_established(a)) {
         if (h->exec_structured) {
             v2_host_structured_on_outer_down(h);
@@ -2520,6 +2607,8 @@ static void exec_tick(struct v2_app *a, struct v2_host *h,
         return;
     }
     exec_pump_control_tx(a, h);
+    if (!h->exec_active)
+        return;
     if (h->exec_id && exec_mode_has_attachment(h)) {
         if (exec_read_output_stream(a, h, h->exec_stdout_stream,
                                     "STDOUT_HEX ") > 0 &&

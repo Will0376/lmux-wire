@@ -4,11 +4,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"lmux/internal/hc2"
 )
+
+func TestMain(m *testing.M) {
+	syscall.Umask(0077)
+	os.Exit(m.Run())
+}
 
 func TestTranscriptCursorAndExpiration(t *testing.T) {
 	dir := t.TempDir()
@@ -36,6 +42,9 @@ func TestTranscriptCursorAndExpiration(t *testing.T) {
 	_, earliest, _, err := s.Read(c.Token, start, 100, 10)
 	if err == nil || err.Error() != "CURSOR_EXPIRED" || earliest == "" {
 		t.Fatalf("want cursor expired, earliest=%s err=%v", earliest, err)
+	}
+	if st, err := os.Stat(c.path); err != nil || st.Size() > s.MaxBytes/2 {
+		t.Fatalf("transcript disk retention exceeded: %v %v", st, err)
 	}
 }
 
@@ -181,8 +190,15 @@ func TestManagerStartupCleanupAndLock(t *testing.T) {
 		t.Fatal("nil session")
 	}
 	m2 := NewManager(dir)
-	if _, err := m2.Start(); err == nil {
-		t.Fatal("second instance acquired lock")
+	if _, err := m2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	if m.InstanceID == m2.InstanceID || m.PrivateDir == m2.PrivateDir {
+		t.Fatal("instances share identity")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sessions", "session-old")); err != nil {
+		t.Fatal("legacy history removed")
 	}
 	m.Close()
 }
@@ -200,10 +216,10 @@ func TestManagerDefaultRuntimeUsesXDG(t *testing.T) {
 	if m.RuntimeDir != want {
 		t.Fatalf("runtime dir = %q, want %q", m.RuntimeDir, want)
 	}
-	if !strings.HasPrefix(s.Dir, filepath.Join(want, "sessions")+string(os.PathSeparator)) {
+	if !strings.HasPrefix(s.Dir, filepath.Join(m.PrivateDir, "sessions")+string(os.PathSeparator)) {
 		t.Fatalf("session dir %q not under %q", s.Dir, want)
 	}
-	if _, err := os.Stat(filepath.Join(want, "current", "session.log")); err != nil {
+	if _, err := os.Stat(filepath.Join(m.InstanceDir, "current", "session.log")); err != nil {
 		t.Fatalf("journal not discoverable under XDG runtime: %v", err)
 	}
 }
@@ -217,7 +233,7 @@ func TestManagerRuntimeOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if !strings.HasPrefix(s.Dir, filepath.Join(dir, "sessions")+string(os.PathSeparator)) {
+	if !strings.HasPrefix(s.Dir, filepath.Join(m.PrivateDir, "sessions")+string(os.PathSeparator)) {
 		t.Fatalf("session dir %q not under explicit runtime %q", s.Dir, dir)
 	}
 }

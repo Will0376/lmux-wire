@@ -37,6 +37,15 @@ jobs:
       - name: Run CI checks
         run: sh scripts/ci-check.sh
 
+      - name: HC2 UID/GID process acceptance (isolated runner, no skips)
+        run: sudo -n env LMUX_SUP_IT_ONLY_HC2_PEERCRED=1 ./build/host/test_supervisor_integration
+
+      - name: Administrative cross-UID acceptance (isolated runner, no skips)
+        run: |
+          mkdir -p /tmp/opencode
+          go test -c -o build/host/mcp-admin-test ./cmd/lmux-mcp
+          sudo -n env LMUX_ADMIN_STRICT=1 ./build/host/mcp-admin-test -test.run '^TestAdminStrictAuthorization$' -test.v
+
       - name: Upload software build outputs
         uses: actions/upload-artifact@v7
         with:
@@ -51,4 +60,3 @@ jobs:
             build/target/lmux
             build/target/lmuxd
             build/target/lmux-uart-dispatch
-

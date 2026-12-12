@@ -642,6 +642,24 @@ static int run_lmux_cli(char *const argv[])
     return -1;
 }
 
+static int wait_host_file_idle(const char *control)
+{
+    char status[32768];
+    long long end = now_ms() + 3000;
+    do {
+        if (read_status_snapshot(control, status, sizeof(status), 1000) < 0)
+            return -1;
+        char *line = strstr(status, "  files id=");
+        char *eol = line ? strchr(line, '\n') : NULL;
+        char *pending = line ? strstr(line, " pending_fd=no ") : NULL;
+        char *active = line ? strstr(line, " active_stream=0 ") : NULL;
+        if (eol && pending && pending < eol && active && active < eol &&
+            strncmp(eol + 1, "    binding ", 12) != 0)
+            return 0;
+    } while (now_ms() < end);
+    return -1;
+}
+
 static int monitored_put(const char *control, const char *sock, const char *target,
                          const uint8_t *data, size_t len)
 {
@@ -836,6 +854,8 @@ static int integration_test(void)
         goto out;
     close(gfd); gfd = -1;
     if (access(file_bad_sock, F_OK) == 0)
+        goto out;
+    if (wait_host_file_idle(control) < 0)
         goto out;
     host_fd_base = count_fds(host);
     target_fd_base = count_fds(target);
@@ -1062,6 +1082,10 @@ static int integration_test(void)
         put_data(file_sock, target_reconnect, (const uint8_t *)"after", 5, 0, 3) < 0 ||
         file_equals_data(target_reconnect, (const uint8_t *)"after", 5) < 0)
         goto out;
+    /* A completed PUT reply precedes local socket/LMUX close reconciliation.
+     * Sample the idle state, not a transient extra binding fd (11 vs 10). */
+    if (wait_host_file_idle(control) < 0)
+        goto out;
     host_fd_base = count_fds(host);
     target_fd_base = count_fds(target);
 
@@ -1082,11 +1106,18 @@ static int integration_test(void)
     }
 
     where = "fd/temp baseline";
-    usleep(300000);
-    if (count_temp_files(dir) != 0 ||
-        (host_fd_base >= 0 && count_fds(host) != host_fd_base) ||
-        (target_fd_base >= 0 && count_fds(target) != target_fd_base))
+    if (wait_host_file_idle(control) < 0)
         goto out;
+    {
+        int temps = count_temp_files(dir);
+        int hf = count_fds(host), tf = count_fds(target);
+        if (temps != 0 || (host_fd_base >= 0 && hf != host_fd_base) ||
+            (target_fd_base >= 0 && tf != target_fd_base)) {
+            fprintf(stderr, "FILE baseline temps=%d host=%d/%d target=%d/%d\n",
+                    temps, hf, host_fd_base, tf, target_fd_base);
+            goto out;
+        }
+    }
 
     rc = 0;
 

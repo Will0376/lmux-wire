@@ -592,6 +592,19 @@ int v2_runtime_close_stream(struct v2_app *a, uint64_t stream_id)
     return lmux2_close_stream(&a->conn, stream_id);
 }
 
+int v2_runtime_abandon_exec_streams(struct v2_app *a, const uint64_t streams[3])
+{
+    unsigned needed = 0;
+    for (unsigned i = 0; i < 3; i++)
+        if (streams[i]) needed++;
+    if (!needed) return 0;
+    if (!a || a->conn.outq_len + needed > LMUX2_OUTQ_CAP) return -1;
+    /* Single loop: reserve all RESET queue capacity before changing anything. */
+    for (unsigned i = 0; i < 3; i++)
+        if (streams[i]) (void)lmux2_reset_stream(&a->conn, streams[i], 0);
+    return 0;
+}
+
 static void accept_carrier(struct v2_app *a, unsigned id)
 {
     struct lmux_carrier_endpoint *ep =
@@ -1634,7 +1647,10 @@ static void feed_lmux_bytes(struct v2_app *a, const uint8_t *buf, size_t len)
 static void feed_carrier(struct v2_app *a)
 {
     uint8_t buf[256];
+    unsigned host_budget = 64;
     for (;;) {
+        if (a->role == LMUX2_ROLE_HOST && !host_budget--)
+            return;
         struct lmux_carrier_io io = lmux_carrier_read(active_carrier(a), buf, sizeof(buf));
         if (io.status == LMUX_CARRIER_IO_PROGRESS) {
             feed_lmux_bytes(a, buf, (size_t)io.n);
@@ -2678,11 +2694,23 @@ static void flush_outer_carrier(struct v2_app *a)
     }
 }
 
+/* Host upper bound, including simultaneous pending and bound endpoints:
+ * two carriers, four local controls/listeners, 8*(listener+pending+8 bindings),
+ * eight HC2 clients, one administrative listener and four bounded peers.
+ * EXEC/FILE attachments are LMUX streams, not host fds. */
+#define V2_POLL_CAP (LMUX_CARRIER_MAX_ENDPOINTS + 4 + 1 + V2_HOST_ADMIN_CLIENTS + \
+                     V2_MAX_SERVICES * (2 + V2_MAX_BINDINGS) + V2_HOST_HC2_CLIENTS)
+
 static int add_poll(struct pollfd *pfds, int *kind, int *svc, int *bind,
                     nfds_t *n, int fd, short events, int k, int s, int b)
 {
-    if (*n >= 64 || fd < 0)
+    if (fd < 0)
         return -1;
+    if (*n >= V2_POLL_CAP) {
+        fprintf(stderr, "fatal: poll capacity exhausted fd=%d kind=%d capacity=%d\n",
+                fd, k, V2_POLL_CAP);
+        abort(); /* Never run with an active endpoint silently omitted. */
+    }
     pfds[*n].fd = fd;
     pfds[*n].events = events;
     pfds[*n].revents = 0;
@@ -2799,9 +2827,10 @@ static void fill_target_service_status(struct v2_app *a)
 static void run_loop(struct v2_app *a)
 {
     while (!a->stop) {
-        struct pollfd pfds[64];
-        int kind[64], svc[64], bind[64];
-        uint64_t pair[64] = {0};
+        struct pollfd pfds[V2_POLL_CAP];
+        int kind[V2_POLL_CAP], svc[V2_POLL_CAP], bind[V2_POLL_CAP];
+        uint64_t pair[V2_POLL_CAP] = {0};
+        struct v2_hc2_key hc2_key[V2_POLL_CAP] = {0};
         nfds_t n = 0, i;
         int endpoint_id;
         long long now = now_ms();
@@ -2909,6 +2938,16 @@ static void run_loop(struct v2_app *a)
                          lmux_carrier_listen_fd(carrier), POLLIN, 8,
                          endpoint_id, -1);
         }
+        v2_host_admin_expire(&a->host);
+        if (a->host.admin_listen_fd >= 0)
+            add_poll(pfds, kind, svc, bind, &n, a->host.admin_listen_fd,
+                     POLLIN, 15, -1, -1);
+        for (unsigned slot = 0; slot < V2_HOST_ADMIN_CLIENTS; slot++) {
+            const struct v2_host_admin_client *c = &a->host.admin_clients[slot];
+            if (c->fd >= 0)
+                add_poll(pfds, kind, svc, bind, &n, c->fd,
+                         c->out_len ? POLLOUT : POLLIN, 16, (int)slot, -1);
+        }
         if (a->host.control_listen_fd >= 0)
             add_poll(pfds, kind, svc, bind, &n, a->host.control_listen_fd, POLLIN, 6, -1, -1);
         if (a->host.control_fd >= 0) {
@@ -2923,9 +2962,6 @@ static void run_loop(struct v2_app *a)
         if (a->host.structured_listen_fd >= 0)
             add_poll(pfds, kind, svc, bind, &n, a->host.structured_listen_fd,
                      POLLIN, 11, -1, -1);
-        if (a->host.structured_fd >= 0)
-            add_poll(pfds, kind, svc, bind, &n, a->host.structured_fd,
-                     v2_host_structured_poll_events(&a->host), 12, -1, -1);
         if (a->worker_mode && a->supervisor_ctrl_fd >= 0)
             add_poll(pfds, kind, svc, bind, &n, a->supervisor_ctrl_fd, POLLIN, 9, -1, -1);
         for (i = 0; i < V2_MAX_SERVICES; i++) {
@@ -3026,13 +3062,33 @@ static void run_loop(struct v2_app *a)
                              ev, 5, (int)i, -1);
             }
         }
+        /* Rotate HC2 snapshot order, retaining immutable connection keys. */
+        for (unsigned off = 0; off < V2_HOST_HC2_CLIENTS; off++) {
+            unsigned slot = (a->host.hc2_round + off) % V2_HOST_HC2_CLIENTS;
+            struct v2_hc2_client *c = &a->host.hc2_clients[slot];
+            nfds_t idx = n;
+            if (c->fd < 0)
+                continue;
+            if (add_poll(pfds, kind, svc, bind, &n, c->fd,
+                         v2_host_structured_poll_events(c), 12, (int)slot, -1) < 0) {
+                fprintf(stderr, "HC2 admission rejected: poll capacity\n");
+                v2_host_structured_drop(a, &a->host, slot);
+                continue;
+            }
+            hc2_key[idx] = c->key;
+            if (v2_host_structured_pending(c))
+                timeout = 0;
+        }
+        a->host.hc2_round = (a->host.hc2_round + 1) % V2_HOST_HC2_CLIENTS;
         if (poll(pfds, n, timeout) < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
         for (i = 0; i < n; i++) {
-            if (!pfds[i].revents)
+            if (!pfds[i].revents &&
+                !(kind[i] == 12 &&
+                  v2_host_structured_pending(&a->host.hc2_clients[svc[i]])))
                 continue;
             if (kind[i] == 1) {
                 unsigned endpoint = (unsigned)svc[i];
@@ -3162,6 +3218,12 @@ static void run_loop(struct v2_app *a)
                 }
                 if (pfds[i].revents & (POLLERR | POLLNVAL))
                     close_pty_attachment(a, s);
+            } else if (kind[i] == 15) {
+                if (pfds[i].revents & POLLIN)
+                    v2_host_admin_accept(&a->host);
+            } else if (kind[i] == 16) {
+                /* Slot not reused during this poll snapshot. */
+                v2_host_admin_service(a, &a->host, (unsigned)svc[i], pfds[i].revents);
             } else if (kind[i] == 6) {
                 if (pfds[i].revents & POLLIN)
                     v2_host_control_accept(&a->host);
@@ -3196,7 +3258,8 @@ static void run_loop(struct v2_app *a)
                 struct v2_host_status st;
                 fill_target_service_status(a);
                 fill_host_status(a, &st);
-                v2_host_structured_service(a, &a->host, &st, pfds[i].revents);
+                v2_host_structured_service(a, &a->host, &st, (unsigned)svc[i],
+                                           pfds[i].fd, hc2_key[i], pfds[i].revents);
             } else if (kind[i] == 13) {
                 if (pfds[i].revents & POLLOUT)
                     carrier_console_tick(a, now_ms());

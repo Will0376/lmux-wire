@@ -37,15 +37,19 @@ const (
 
 type Manager struct {
 	RuntimeDir      string
+	InstanceID      string
+	InstanceDir     string
+	PrivateDir      string
 	MaxSessions     int
 	SessionBytes    int64
 	Grace           time.Duration
 	JournalSegment  int64
 	SessionSequence uint64
 
-	mu      sync.Mutex
-	lock    *os.File
-	session *Session
+	mu       sync.Mutex
+	lock     *os.File
+	instance *os.File
+	session  *Session
 }
 
 type Session struct {
@@ -133,6 +137,9 @@ func DefaultRuntimeDir() (string, error) {
 func (m *Manager) Start() (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.instance != nil {
+		return nil, errors.New("runtime instance already started")
+	}
 	if m.RuntimeDir == "" {
 		runtime, err := DefaultRuntimeDir()
 		if err != nil {
@@ -140,22 +147,15 @@ func (m *Manager) Start() (*Session, error) {
 		}
 		m.RuntimeDir = runtime
 	}
-	if err := os.MkdirAll(filepath.Join(m.RuntimeDir, "sessions"), 0700); err != nil {
+	if err := m.startInstance(); err != nil {
+		m.closeInstanceLocked()
 		return nil, err
 	}
-	lock, err := os.OpenFile(filepath.Join(m.RuntimeDir, "owner.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	s, err := m.createSessionLocked()
 	if err != nil {
-		return nil, err
+		m.closeInstanceLocked()
 	}
-	if err := tryLock(lock); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("lmux-mcp already running: %w", err)
-	}
-	m.lock = lock
-	if err := m.cleanupStaleLocked(); err != nil {
-		return nil, err
-	}
-	return m.createSessionLocked()
+	return s, err
 }
 
 func (m *Manager) Close() {
@@ -164,32 +164,28 @@ func (m *Manager) Close() {
 	if m.session != nil {
 		m.session.Close()
 	}
+	m.closeInstanceLocked()
+}
+
+func (m *Manager) closeInstanceLocked() {
 	if m.lock != nil {
 		m.lock.Close()
 		m.lock = nil
 	}
-}
-
-func (m *Manager) cleanupStaleLocked() error {
-	sessions := filepath.Join(m.RuntimeDir, "sessions")
-	entries, err := os.ReadDir(sessions)
-	if err != nil {
-		return err
+	if m.instance != nil {
+		m.instance.Close()
+		m.instance = nil
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	for len(entries) >= m.MaxSessions && len(entries) > 0 {
-		if err := os.RemoveAll(filepath.Join(sessions, entries[0].Name())); err != nil {
-			return err
-		}
-		entries = entries[1:]
-	}
-	return nil
 }
 
 func (m *Manager) createSessionLocked() (*Session, error) {
-	id := "s-" + randomHex(8)
-	dir := filepath.Join(m.RuntimeDir, "sessions", "session-"+id)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	suffix, err := randomHex(16)
+	if err != nil {
+		return nil, err
+	}
+	id := "s-" + suffix
+	dir := filepath.Join(m.PrivateDir, "sessions", "session-"+id)
+	if err := os.Mkdir(dir, 0700); err != nil {
 		return nil, err
 	}
 	s := &Session{
@@ -206,10 +202,10 @@ func (m *Manager) createSessionLocked() (*Session, error) {
 		return nil, err
 	}
 	s.Journal("SESSION_OPEN", nil)
-	tmp := filepath.Join(m.RuntimeDir, "current.tmp")
+	tmp := filepath.Join(m.PrivateDir, "current.tmp")
 	_ = os.Remove(tmp)
 	if err := os.Symlink(filepath.Join("sessions", "session-"+id), tmp); err == nil {
-		_ = os.Rename(tmp, filepath.Join(m.RuntimeDir, "current"))
+		_ = os.Rename(tmp, filepath.Join(m.PrivateDir, "current"))
 	}
 	m.session = s
 	return s, nil
@@ -277,7 +273,11 @@ func (s *Session) NewCommand(argv []string, cwd string, execRef, targetID uint64
 		return nil, err
 	}
 	s.nextToken++
-	token := fmt.Sprintf("c-%d-%s", s.nextToken, randomHex(4))
+	suffix, err := randomHex(16)
+	if err != nil {
+		return nil, err
+	}
+	token := fmt.Sprintf("c-%d-%s", s.nextToken, suffix)
 	path := filepath.Join(s.Dir, "command-"+safeName(token)+".transcript")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
 	if err != nil {
@@ -286,14 +286,26 @@ func (s *Session) NewCommand(argv []string, cwd string, execRef, targetID uint64
 	c := &Command{Token: token, ExecRef: execRef, TargetID: targetID, Kind: kind, Argv: append([]string(nil), argv...), CWD: cwd, State: "STARTING", Created: time.Now(), file: f, path: path}
 	s.commands[token] = c
 	s.JournalLocked("COMMAND_START", map[string]any{"cmd": token, "kind": kind, "argv": argv, "cwd": cwd})
-	return c, nil
+	return commandSnapshot(c), nil
+}
+
+// Callers observe immutable metadata, never a pointer concurrently updated by
+// the HC2 reader or transcript retention. Events remain owned by Session.Read.
+func commandSnapshot(c *Command) *Command {
+	if c == nil {
+		return nil
+	}
+	snapshot := *c
+	snapshot.Events = nil
+	snapshot.file = nil
+	return &snapshot
 }
 
 func (s *Session) Command(token string) (*Command, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.commands[token]
-	return c, ok
+	return commandSnapshot(c), ok
 }
 
 func (s *Session) ByExecRef(ref uint64) *Command {
@@ -301,7 +313,7 @@ func (s *Session) ByExecRef(ref uint64) *Command {
 	defer s.mu.Unlock()
 	for _, c := range s.commands {
 		if c.ExecRef == ref && !c.Released {
-			return c
+			return commandSnapshot(c)
 		}
 	}
 	return nil
@@ -427,12 +439,12 @@ func (s *Session) Read(token, cursor string, maxBytes, maxEvents int) ([]map[str
 	}
 	start := s.floorEvent
 	if cursor != "" {
-		seq, err := parseCursor(cursor)
+		seq, err := s.parseCursor(cursor)
 		if err != nil {
 			return nil, "", false, errors.New("INVALID_ARGUMENT")
 		}
 		if seq < s.floorEvent {
-			return nil, cursorFor(s.floorEvent), false, errors.New("CURSOR_EXPIRED")
+			return nil, s.cursorFor(s.floorEvent), false, errors.New("CURSOR_EXPIRED")
 		}
 		start = seq
 	}
@@ -452,7 +464,7 @@ func (s *Session) Read(token, cursor string, maxBytes, maxEvents int) ([]map[str
 		if len(out) >= maxEvents || (used > 0 && used+len(ev.Data) > maxBytes) {
 			break
 		}
-		item := eventForClient(ev)
+		item := s.eventForClient(ev)
 		out = append(out, item)
 		used += len(ev.Data)
 		next = ev.Seq + 1
@@ -464,13 +476,13 @@ func (s *Session) Read(token, cursor string, maxBytes, maxEvents int) ([]map[str
 			break
 		}
 	}
-	return out, cursorFor(next), atEnd, nil
+	return out, s.cursorFor(next), atEnd, nil
 }
 
 func (s *Session) InitialCursor() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return cursorFor(s.nextEvent + 1)
+	return s.cursorFor(s.nextEvent + 1)
 }
 
 func (s *Session) appendEventLocked(c *Command, ev Event) error {
@@ -508,6 +520,7 @@ func (s *Session) enforceBudgetLocked() {
 	if limit < 1024*1024 {
 		limit = s.MaxBytes / 2
 	}
+	compacted := map[*Command]bool{}
 	for s.storageBytes > limit {
 		var oldest *Command
 		for _, c := range s.commands {
@@ -519,17 +532,47 @@ func (s *Session) enforceBudgetLocked() {
 			}
 		}
 		if oldest == nil {
-			return
+			break
 		}
 		ev := oldest.Events[0]
 		oldest.Events = oldest.Events[1:]
+		compacted[oldest] = true
 		reclaimed := int64(transcriptRecordHeader + len(ev.State) + len(ev.Data))
 		oldest.bytes -= reclaimed
 		s.storageBytes -= reclaimed
 		if ev.Seq+1 > s.floorEvent {
 			oldFloor := s.floorEvent
 			s.floorEvent = ev.Seq + 1
-			s.JournalLocked("TRANSCRIPT_TRUNCATED", map[string]any{"old_floor": cursorFor(oldFloor), "new_floor": cursorFor(s.floorEvent), "bytes_reclaimed": reclaimed})
+			s.JournalLocked("TRANSCRIPT_TRUNCATED", map[string]any{"old_floor": s.cursorFor(oldFloor), "new_floor": s.cursorFor(s.floorEvent), "bytes_reclaimed": reclaimed})
+		}
+	}
+	// Retention must bound disk usage too, not just cursor-visible memory.
+	// Reuse the already-open private inode; never reopen a replaceable path.
+	for c := range compacted {
+		if c.file == nil {
+			continue
+		}
+		if err := c.file.Truncate(0); err != nil {
+			continue
+		}
+		if _, err := c.file.Seek(0, 0); err != nil {
+			continue
+		}
+		for _, ev := range c.Events {
+			var hdr [transcriptRecordHeader]byte
+			binary.LittleEndian.PutUint64(hdr[0:8], ev.Seq)
+			hdr[8] = ev.Kind
+			binary.LittleEndian.PutUint32(hdr[9:13], uint32(len(ev.Data)))
+			binary.LittleEndian.PutUint32(hdr[13:17], uint32(len(ev.State)))
+			if _, err := c.file.Write(hdr[:]); err != nil {
+				break
+			}
+			if _, err := c.file.WriteString(ev.State); err != nil {
+				break
+			}
+			if _, err := c.file.Write(ev.Data); err != nil {
+				break
+			}
 		}
 	}
 }
@@ -594,25 +637,26 @@ func CommandStatus(c *Command) map[string]any {
 	return out
 }
 
-func cursorFor(seq uint64) string {
+func (s *Session) cursorFor(seq uint64) string {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], seq)
-	return "c:" + base64.RawURLEncoding.EncodeToString(b[:])
+	return "c:" + s.ID + ":" + base64.RawURLEncoding.EncodeToString(b[:])
 }
 
-func parseCursor(s string) (uint64, error) {
-	if !strings.HasPrefix(s, "c:") {
+func (s *Session) parseCursor(cursor string) (uint64, error) {
+	prefix := "c:" + s.ID + ":"
+	if !strings.HasPrefix(cursor, prefix) {
 		return 0, errors.New("bad cursor")
 	}
-	b, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(s, "c:"))
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(cursor, prefix))
 	if err != nil || len(b) != 8 {
 		return 0, errors.New("bad cursor")
 	}
 	return binary.BigEndian.Uint64(b), nil
 }
 
-func eventForClient(ev Event) map[string]any {
-	m := map[string]any{"cursor": cursorFor(ev.Seq), "event": eventName(ev.Kind)}
+func (s *Session) eventForClient(ev Event) map[string]any {
+	m := map[string]any{"cursor": s.cursorFor(ev.Seq), "event": eventName(ev.Kind)}
 	if ev.Stream != "" {
 		m["stream"] = ev.Stream
 	}
@@ -705,13 +749,10 @@ func safeName(s string) string {
 	return b.String()
 }
 
-func randomHex(n int) string {
+func randomHex(n int) (string, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		now := uint64(time.Now().UnixNano())
-		for i := range b {
-			b[i] = byte(now >> (uint(i%8) * 8))
-		}
+		return "", fmt.Errorf("secure identity randomness unavailable: %w", err)
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(b), nil
 }

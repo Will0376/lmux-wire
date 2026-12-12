@@ -289,7 +289,7 @@ static int check_filter(const uint8_t *in, size_t in_len, const uint8_t *want, s
     term_filter_input(&p, in, in_len, &prefix);
     if (term_detach != want_detach)
         return -1;
-    if (p.len != want_len || memcmp(p.buf + p.off, want, want_len) != 0)
+    if (p.len != want_len || (want_len && memcmp(p.buf + p.off, want, want_len) != 0))
         return -1;
     return 0;
 }
@@ -452,6 +452,50 @@ progress_setup_failed:
     return fail("progress fd setup");
 }
 
+static int test_stream_batched_output_backpressure(void)
+{
+    struct stream_client *c = calloc(1, sizeof(*c));
+    if (!c) return -1;
+    c->ref = 37;
+    for (unsigned which = 0; which < 2; which++) {
+        struct stream_queue *q = which ? &c->errq : &c->outq;
+        uint8_t p[520], done[32] = {0};
+        struct stream_frame fr;
+        q->pos = 0;
+        q->len = sizeof(q->data);
+        memset(q->data, 0x55, q->len);
+        lmux_put_le64(p, c->ref);
+        for (unsigned i = 0; i < 512; i++) p[8 + i] = (uint8_t)i;
+        lmux_put_le64(done, c->ref);
+        done[16] = V2_EXEC_STATUS_DONE;
+        c->rx_len = 0;
+        c->done_seen = 0;
+        if (stream_append_frame(c->rx, sizeof(c->rx), &c->rx_len,
+                                which ? LMUX_HC2_EXEC_STDERR : LMUX_HC2_EXEC_STDOUT,
+                                0, p, sizeof(p)) < 0 ||
+            stream_append_frame(c->rx, sizeof(c->rx), &c->rx_len,
+                                LMUX_HC2_EXEC_STATE, 0, done, sizeof(done)) < 0)
+            goto bad;
+        size_t before = c->rx_len;
+        if (stream_parse_one_frame(c, &fr) != 0 || c->rx_len != before ||
+            c->done_seen || q->len != sizeof(q->data))
+            goto bad;
+        q->pos += 512; /* a real sink write made room; no buffer expansion */
+        if (stream_parse_one_frame(c, &fr) != 1 ||
+            stream_handle_frame(c, &fr) != 0 ||
+            memcmp(q->data + q->len - 512, p + 8, 512) ||
+            stream_parse_one_frame(c, &fr) != 1 ||
+            stream_handle_frame(c, &fr) != 0 || !c->done_seen || c->rx_len)
+            goto bad;
+        q->pos = q->len = 0;
+    }
+    free(c);
+    return 0;
+bad:
+    free(c);
+    return -1;
+}
+
 int main(void)
 {
     const uint8_t normal[] = { 'a', 0x03, 'b' };
@@ -531,6 +575,8 @@ int main(void)
     if (test_progress_helpers())
         return 1;
 
+    if (test_stream_batched_output_backpressure() < 0)
+        return fail("stream batched output must wait without consuming bytes");
     puts("lmux client selftest ok");
     return 0;
 }

@@ -75,6 +75,7 @@ func start(ctx context.Context, env []string, path string, args ...string) (*Pro
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(cctx, path, args...)
+	bindParentLifetime(cmd)
 	if env != nil {
 		cmd.Env = env
 	}

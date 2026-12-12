@@ -122,6 +122,10 @@ the primary hardware-supported workflow for the Hantek target baseline.
 
 `debug_evaluate` uses normal GDB expression semantics and may not be
 side-effect-free.
+M3.3 conservatively checks bound debug authority for **all** MI commands,
+including threads, evaluation and memory/register reads. Local status/list/
+diagnostic/wait tools remain available in standby/quarantine without ACQUIRE.
+See [classification, pins and quarantine](mcp-debug-authority.md).
 
 `debug_interrupt` asks host GDB to interrupt the inferior over the normal remote
 protocol path. A successful tool return means the interrupt request was accepted
@@ -143,7 +147,8 @@ LMUX transport failure. Historical gdbserver versions have had Ctrl-C/SIGIO
 handling fixes, so replacing or rebuilding the old vendor gdbserver is the
 preferred follow-up.
 
-`debug_memory_read` is read-only and bounded to 64 KiB per call. Its optional
+`debug_memory_read` is bounded to 64 KiB per call; its GDB expression/protocol path
+is not treated as standby-safe merely because the operation is named read. Its optional
 `format` parameter accepts `base64` (the default), `hex`, or `both`. Omitting
 `format` preserves the original `{base64, bytes}` response. `hex` returns
 `{address, hex, bytes}`, where `address` is GDB's actual resolved starting
@@ -166,21 +171,27 @@ RSP parsing in `lmuxd`.
 
 ## Detach And Stop
 
-`debug_detach` is graceful: detach the inferior through GDB, shut down host GDB,
-release the target gdbserver EXEC, remove the private socket, and free capacity.
+`debug_detach` is graceful: detach through GDB, then require authoritative target
+gdbserver EXEC termination before resolving its critical pin and local resources.
+MI detach success alone is not terminal proof. Missing proof gives quarantine/
+RECOVERY_REQUIRED, not automatic EOF, kill or unpin.
 Detach is intended to preserve normal GDB detach semantics for the inferior.
 
 `debug_stop` is emergency cleanup. It does not promise detach semantics for the
 inferior. It tears down broken plumbing, terminates host GDB, sends TERM and then
-KILL to the target gdbserver EXEC through HC2, releases the ref, removes the
-socket, and frees capacity.
+KILL to the owned target gdbserver EXEC through generation-fenced HC2. It requires
+authoritative terminal observation; it does not use EXEC_RELEASE as exit proof.
+Both explicit cleanup paths remain admissible under YIELD_PENDING. Neither runs
+automatically because another MCP wants the operator.
 
 ## Reconnect And Worker Replacement
 
-LMUX 1.0 does not promise transparent debugger survival across LMUX reconnect. If the
-RSP byte stream cannot be proven continuous, the session becomes `LOST` and is
-cleaned up explicitly. Worker replacement loses the target gdbserver execution
-and therefore the debug session.
+M3.3 permits authenticated idle HC2 reconnect with the same logical owner and
+unchanged debug generation; it never repeats START or implicitly reacquires.
+If RSP continuity/authority is uncertain, the context is QUARANTINED. Worker
+replacement reports remote loss but cannot erase an unresolved critical pin.
+MCP EOF/SIGTERM/SIGKILL close local resources only. Disconnection itself may
+affect debugger/inferior behavior; it is not proof of unchanged remote state.
 
 ## Self-Debug Restriction
 

@@ -30,6 +30,10 @@ struct faults {
     int duplicated_fragment;
     int dropped_ack;
     int injected_long_noise;
+    pid_t host_pid;
+    int host_reaped;
+    uint8_t final_ack[LMUX_DIRTY_RECORD_MAX];
+    size_t final_ack_len;
 };
 
 static long long now_ms(void)
@@ -46,6 +50,12 @@ static void pattern(uint8_t *buf, size_t offset, size_t len)
         size_t n = offset + i;
         buf[i] = (uint8_t)((n * 131u + 0x5du) ^ (n >> 3));
     }
+}
+
+static size_t pattern_chunk(size_t sent)
+{
+    size_t chunk = 97 + ((sent / 97) * 211) % 928;
+    return chunk > TOTAL_BYTES - sent ? TOTAL_BYTES - sent : chunk;
 }
 
 static int set_nonblock(int fd)
@@ -83,8 +93,7 @@ static int child_peer(int fd, int host)
         uint64_t now = (uint64_t)now_ms();
 
         if (host && sent < TOTAL_BYTES) {
-            size_t chunk = 97 + ((sent / 97) * 211) % 928;
-            if (chunk > TOTAL_BYTES - sent) chunk = TOTAL_BYTES - sent;
+            size_t chunk = pattern_chunk(sent);
             pattern(packet, sent, chunk);
             if (lmux_dirty_submit(&d, packet, chunk, now, NULL) == 0)
                 sent += chunk;
@@ -259,6 +268,24 @@ static int proxy_read(struct proxy_dir *dir, struct faults *faults)
     for (i = 0; i < (size_t)n; i++) {
         if (dir->line_len == sizeof(dir->line)) return -1;
         dir->line[dir->line_len++] = buf[i];
+        if (dir->to_target && faults->final_ack_len && !faults->host_reaped &&
+            dir->line_len >= 40 && dir->line_len < faults->final_ack_len &&
+            !memcmp(dir->line, faults->final_ack, dir->line_len)) {
+            int status;
+            pid_t r;
+            /* The host has written its last ACK and can exit before the
+             * proxy drains the full line. Force that legal event ordering,
+             * without sleeps, lost bytes or protocol changes. */
+            do {
+                r = waitpid(faults->host_pid, &status, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r != faults->host_pid || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0)
+                return -1;
+            faults->host_reaped = 1;
+            fprintf(stderr, "dirty terminal barrier: host exited, final ACK drained=%zu/%zu\n",
+                    dir->line_len, faults->final_ack_len);
+        }
         if (buf[i] == '\n') {
             if (forward_record(dir, faults) < 0) return -1;
             dir->line_len = 0;
@@ -283,7 +310,7 @@ static int wait_child(pid_t pid, int *done)
     return 0;
 }
 
-static int test_process_fault_proxy(void)
+static int test_process_fault_proxy(int force_final_ack)
 {
     int host_pair[2], target_pair[2];
     pid_t host_pid, target_pid;
@@ -326,6 +353,23 @@ static int test_process_fault_proxy(void)
     close(host_pair[1]); close(target_pair[1]);
     set_nonblock(host_pair[0]); set_nonblock(target_pair[0]);
     memset(&dirs, 0, sizeof(dirs)); memset(&faults, 0, sizeof(faults));
+    if (force_final_ack) {
+        struct lmux_dirty_record ack = {0};
+        size_t sent = 0;
+        uint32_t packets = 0;
+        while (sent < TOTAL_BYTES) {
+            sent += pattern_chunk(sent);
+            packets++;
+        }
+        ack.type = LMUX_DIRTY_ACK;
+        ack.session_id = 0x2222;
+        ack.packet_seq = packets - 1;
+        faults.host_pid = host_pid;
+        if (lmux_dirty_record_encode(&ack, faults.final_ack,
+                                     sizeof(faults.final_ack),
+                                     &faults.final_ack_len) < 0)
+            goto bad;
+    }
     dirs[0].in_fd = host_pair[0]; dirs[0].out_fd = target_pair[0];
     dirs[0].to_target = 1;
     dirs[1].in_fd = target_pair[0]; dirs[1].out_fd = host_pair[0];
@@ -334,7 +378,10 @@ static int test_process_fault_proxy(void)
             { host_pair[0], POLLIN, 0 }, { target_pair[0], POLLIN, 0 }
         };
         poll(pfds, 2, 20);
-        if (!host_done && proxy_read(&dirs[0], &faults) < 0) goto bad;
+        /* Process exit is not socket EOF. Its final ACK may still be in the
+         * kernel socket buffer or only partly assembled in dirs[0].line. */
+        if (proxy_read(&dirs[0], &faults) < 0) goto bad;
+        if (faults.host_reaped) host_done = 1;
         if (proxy_read(&dirs[1], &faults) < 0) goto bad;
         if (wait_child(host_pid, &host_done) < 0 ||
             wait_child(target_pid, &target_done) < 0)
@@ -344,10 +391,12 @@ static int test_process_fault_proxy(void)
     if (!host_done || !target_done || !faults.corrupted_fragment ||
         !faults.corrupted_reverse_fragment ||
         !faults.dropped_fragment || !faults.duplicated_fragment ||
-        !faults.dropped_ack || !faults.injected_long_noise)
+        !faults.dropped_ack || !faults.injected_long_noise ||
+        (force_final_ack && !faults.host_reaped))
         goto bad_after_close;
     return 0;
 bad:
+    if (faults.host_reaped) host_done = 1;
     close(host_pair[0]); close(target_pair[0]);
 bad_after_close:
     fprintf(stderr,
@@ -387,8 +436,12 @@ static int test_process_peer_disappearance(void)
 
 int main(void)
 {
-    if (test_process_fault_proxy() < 0) {
+    if (test_process_fault_proxy(0) < 0) {
         fprintf(stderr, "dirty integration failed: fault proxy\n");
+        return 1;
+    }
+    if (test_process_fault_proxy(1) < 0) {
+        fprintf(stderr, "dirty integration failed: exited sender socket drain\n");
         return 1;
     }
     if (test_process_peer_disappearance() < 0) {

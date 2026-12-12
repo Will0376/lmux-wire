@@ -229,6 +229,27 @@ void v2_host_cleanup_terminal_bindings(struct v2_app *a, struct v2_host *h,
             }
         }
     }
+    /* A disconnected PTY endpoint has no output consumer. Its already
+     * requested local close may still be waiting for the producer's queued
+     * output/close. Retaining orphan RX credit here deadlocks that retirement
+     * under continuous output (LOCAL_CLOSED, full RX, no binding).
+     * Never apply this to a live binding or to daemon-owned EXEC/FILE streams. */
+    for (i = 0; i < LMUX2_CORE_MAX_STREAMS; i++) {
+        struct lmux2_stream *st = &conn->streams[i];
+        struct v2_host_service *s;
+        int bound = 0;
+        if (st->state != LMUX2_STREAM_LOCAL_CLOSED &&
+            st->state != LMUX2_STREAM_TERMINAL)
+            continue;
+        s = v2_host_service_find_id(h->services, st->service_id);
+        if (!s || s->type != V2_SERVICE_PTY)
+            continue;
+        for (j = 0; j < V2_MAX_BINDINGS; j++)
+            if (s->bindings[j].fd >= 0 && s->bindings[j].stream_id == st->id)
+                bound = 1;
+        if (!bound)
+            (void)lmux2_stream_consume(conn, st->id, st->rx.len);
+    }
 }
 
 void v2_host_accept_service_client(struct v2_app *a, struct v2_host *h,
@@ -236,7 +257,8 @@ void v2_host_accept_service_client(struct v2_app *a, struct v2_host *h,
                                    struct v2_host_service *s)
 {
     (void)h;
-    for (;;) {
+    unsigned budget = 8;
+    while (budget--) {
         int fd = accept(s->listen_fd, NULL, NULL);
         uint64_t stream_id, token = 0;
         if (fd < 0) {
