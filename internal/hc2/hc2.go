@@ -323,9 +323,23 @@ type Client struct {
 	writeMu sync.Mutex
 
 	mu      sync.Mutex
-	pending map[uint64]chan Frame
+	pending map[uint64]*pendingRequest
 	closed  bool
 	err     error
+}
+
+type requestResult struct {
+	frame Frame
+	err   error
+}
+
+type pendingRequest struct {
+	reply chan requestResult
+	// Serialize registration with cancellation, never with Client.mu: a
+	// registrar may acquire application locks whose owners query Closed().
+	mu        sync.Mutex
+	cancelled bool
+	register  func(Frame) error
 }
 
 // Session holds a daemon-scoped resume credential in memory only. Keep the same
@@ -372,7 +386,7 @@ func DialSession(ctx context.Context, path string, h Handler, session *Session) 
 		br:      bufio.NewReader(conn),
 		bw:      bufio.NewWriter(conn),
 		handler: h,
-		pending: make(map[uint64]chan Frame),
+		pending: make(map[uint64]*pendingRequest),
 	}
 	c.nextReq.Store(1)
 	if err := c.writeFrame(Frame{Type: TypeClientHello, RequestID: c.nextID()}); err != nil {
@@ -442,7 +456,7 @@ func (c *Client) Close() error {
 	c.closed = true
 	for id, ch := range c.pending {
 		delete(c.pending, id)
-		close(ch)
+		close(ch.reply)
 	}
 	c.mu.Unlock()
 	return c.conn.Close()
@@ -463,8 +477,20 @@ func (c *Client) nextID() uint64 {
 }
 
 func (c *Client) Request(ctx context.Context, typ uint16, payload []byte) (Frame, error) {
+	return c.request(ctx, typ, payload, nil)
+}
+
+// register runs in wire order, before the next event is read and before the
+// caller sees success. It must not issue synchronous HC2 requests. Cancellation
+// waits for an already-entered registrar; it can never mutate state after this
+// request returns. Registration failure fails the transport closed, not START
+// replay or silent output discard.
+func (c *Client) request(ctx context.Context, typ uint16, payload []byte, register func(Frame) error) (Frame, error) {
+	if err := ctx.Err(); err != nil {
+		return Frame{}, err
+	}
 	req := c.nextID()
-	ch := make(chan Frame, 4)
+	pending := &pendingRequest{reply: make(chan requestResult, 4), register: register}
 	c.mu.Lock()
 	if c.closed {
 		err := c.err
@@ -474,10 +500,10 @@ func (c *Client) Request(ctx context.Context, typ uint16, payload []byte) (Frame
 		}
 		return Frame{}, err
 	}
-	c.pending[req] = ch
+	c.pending[req] = pending
 	c.mu.Unlock()
 	if err := c.writeFrame(Frame{Type: typ, RequestID: req, Payload: payload}); err != nil {
-		c.forget(req)
+		c.abandon(req, pending)
 		_ = c.conn.Close()
 		c.closeWith(err)
 		return Frame{}, err
@@ -485,9 +511,9 @@ func (c *Client) Request(ctx context.Context, typ uint16, payload []byte) (Frame
 	for {
 		select {
 		case <-ctx.Done():
-			c.forget(req)
+			c.abandon(req, pending)
 			return Frame{}, ctx.Err()
-		case fr, ok := <-ch:
+		case result, ok := <-pending.reply:
 			if !ok {
 				_, err := c.Closed()
 				if err == nil {
@@ -495,6 +521,10 @@ func (c *Client) Request(ctx context.Context, typ uint16, payload []byte) (Frame
 				}
 				return Frame{}, err
 			}
+			if result.err != nil {
+				return Frame{}, result.err
+			}
+			fr := result.frame
 			if fr.Type == TypeError {
 				e := DecodeError(fr.Payload)
 				if e.Code == ErrOK {
@@ -511,6 +541,13 @@ func (c *Client) forget(req uint64) {
 	c.mu.Lock()
 	delete(c.pending, req)
 	c.mu.Unlock()
+}
+
+func (c *Client) abandon(req uint64, pending *pendingRequest) {
+	c.forget(req)
+	pending.mu.Lock()
+	pending.cancelled = true
+	pending.mu.Unlock()
 }
 
 func (c *Client) writeFrame(fr Frame) error {
@@ -546,14 +583,27 @@ func (c *Client) readLoop() {
 		}
 		if fr.RequestID != 0 {
 			c.mu.Lock()
-			ch := c.pending[fr.RequestID]
-			if ch != nil {
+			pending := c.pending[fr.RequestID]
+			if pending != nil {
 				delete(c.pending, fr.RequestID)
 			}
 			c.mu.Unlock()
-			if ch != nil {
-				ch <- fr
-				close(ch)
+			if pending != nil {
+				var registerErr error
+				pending.mu.Lock()
+				if !pending.cancelled && pending.register != nil && fr.Type != TypeError {
+					if err := pending.register(fr); err != nil {
+						registerErr = fmt.Errorf("HC2 response registration failed; operation outcome must not be replayed: %w", err)
+					}
+				}
+				pending.mu.Unlock()
+				pending.reply <- requestResult{frame: fr, err: registerErr}
+				close(pending.reply)
+				if registerErr != nil {
+					_ = c.conn.Close()
+					c.closeWith(registerErr)
+					return
+				}
 				continue
 			}
 		}
@@ -567,7 +617,7 @@ func (c *Client) closeWith(err error) {
 	c.err = err
 	for id, ch := range c.pending {
 		delete(c.pending, id)
-		close(ch)
+		close(ch.reply)
 	}
 	c.mu.Unlock()
 }

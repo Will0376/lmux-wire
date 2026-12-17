@@ -20,6 +20,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "--lmux-output-fixture" {
+		runOutputFixture()
+		return
+	}
 	syscall.Umask(0077)
 	if os.Getenv("LMUX_MCP_RSP_FIXTURE") == "1" {
 		runRSPFixture()
@@ -132,7 +136,7 @@ func (f *mcpFakeHC2) Request(ctx context.Context, typ uint16, payload []byte) (h
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch typ {
-	case hc2.TypeExecStart:
+	case hc2.TypeExecStart, hc2.TypeExecStartClassified:
 		f.nextRef++
 		return hc2.Frame{Type: hc2.TypeExecStarted, Payload: mcpExecStatePayload(f.nextRef, 2)}, nil
 	case hc2.TypeExecStdinData:
@@ -366,3 +370,10 @@ func (f *mcpFakeHC2) OperatorMutation(ctx context.Context, generation uint64, ty
 }
 func (f *mcpFakeHC2) Closed() (bool, error) { return false, nil }
 func (f *mcpFakeHC2) Close() error          { return nil }
+func (f *mcpFakeHC2) OperatorMutationRegistered(ctx context.Context, generation uint64, typ uint16, p []byte, register func(hc2.Frame) error) (hc2.Frame, error) {
+	fr, err := f.OperatorMutation(ctx, generation, typ, p)
+	if err == nil && register != nil && fr.Type != hc2.TypeError {
+		err = register(fr)
+	}
+	return fr, err
+}

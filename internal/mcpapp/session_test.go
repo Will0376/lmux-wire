@@ -16,6 +16,29 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestCommandInitialCursorPrecedesEarlyOutput(t *testing.T) {
+	m := NewManager(t.TempDir())
+	s, err := m.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cmd, err := s.NewCommand([]string{"/bin/uname", "-a"}, "", 1, 1, "oneshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendOutput(cmd.Token, "stdout", []byte("early\x00stdout")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateState(cmd.Token, hc2.ExecState{Ref: 1, State: 4}); err != nil {
+		t.Fatal(err)
+	}
+	items, _, end, err := s.Read(cmd.Token, cmd.InitialCursor, 1024, 10)
+	if err != nil || !end || len(items) != 2 || items[0]["bytes"] != 12 {
+		t.Fatal("creation cursor skipped early output", items, end, err)
+	}
+}
+
 func TestTranscriptCursorAndExpiration(t *testing.T) {
 	dir := t.TempDir()
 	s := &Session{ID: "s", Dir: dir, MaxBytes: 1024, JournalSegment: 256, commands: map[string]*Command{}, floorEvent: 1}

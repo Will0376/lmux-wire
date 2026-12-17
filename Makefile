@@ -173,7 +173,7 @@ $(HOST_DIR)/test_host_scheduler: $(UNIT_TEST_DIR)/test_host_scheduler.c $(COMMON
 	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -o $@ $(UNIT_TEST_DIR)/test_host_scheduler.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
 
 $(HOST_DIR)/lmuxd-operator-test: $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC) $(LMUX2_RUNTIME_SRC) $(HOST_SUBSYS_HDRS) $(GEN_VERSION) | $(HOST_DIR)
-	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -Wl,--wrap=v2_runtime_stream_write,--wrap=v2_runtime_stream_read,--wrap=fchown -o $@ $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
+	$(HOST_CC) $(COMMON_CFLAGS) $(HOST_CFLAGS) -Wl,--wrap=v2_runtime_stream_write,--wrap=v2_runtime_stream_read,--wrap=v2_runtime_stream_state,--wrap=fchown -o $@ $(INTEGRATION_TEST_DIR)/host_operator_test_driver.c $(COMMON_SRC) $(LMUX2_SRC) $(CARRIER_SRC) $(SERVICES_SRC) $(HOST_SUBSYS_SRC) $(SUPERVISOR_SRC) $(LINK_SRC)
 
 test-services: $(HOST_DIR)/lmuxd-operator-test
 

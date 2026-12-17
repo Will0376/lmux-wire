@@ -267,6 +267,35 @@ Debug START instead registers an atomic managed critical pin. Unknown legacy
 START stays conservative. This trusts the local caller's semantic intent; it
 does not identify GDB by argv. See [debug authority](mcp-debug-authority.md).
 
+### Command output and voluntary operator release
+
+`command_start.initial_cursor` begins at command registration, not at the time
+the tool response is returned. Read from this cursor to include immediate output
+from commands which already reached DONE before START returned. Stdout/stderr
+remain byte-clean; binary events use base64. DONE follows output drain, not just
+child exit.
+
+The optional string `operator_release` describes the **separate operator lease**,
+not the command/FILE result:
+
+* `released`: safe release acknowledged, or current status confirms this instance
+  no longer holds that lease without fencing/recovery uncertainty.
+* `deferred`, with `operator_release_reason="RETIRING"`: the operation completed;
+  safe relinquish is pending only control-stream retirement. Existing maintenance
+  will attempt safe release while this MCP instance and generation remain live.
+  No force unlock or command replay is needed for this transient condition.
+* `error`: inspect `operator_release_error` and `operator_release_blockers`.
+  Unknown/mixed blockers, recovery/fencing, transport errors, unexpected denials
+  and retirement still pending after the five-second diagnostic threshold are
+  not converted into benign deferral. This threshold changes no barrier/timeout.
+
+`lmux_status.operator_lease` reports the current observed global/session state,
+current lease generation, last release attempt, pending age, whether safe retries
+are scheduled and raw diagnostics. FREE is an observation, never inferred from
+a deferred result. Raw BUSY is also retained in the bounded session journal.
+This is additive MCP presentation; HC2 codes, masks and C arbiter semantics are
+unchanged. Debug MI result shapes remain unchanged.
+
 ## Retention
 
 V1 defaults:

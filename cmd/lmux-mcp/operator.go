@@ -17,6 +17,7 @@ type controlClient interface {
 	ReleaseOperator(context.Context, uint64) (hc2.OperatorState, error)
 	OperatorStatus(context.Context) (hc2.OperatorState, error)
 	OperatorMutation(context.Context, uint64, uint16, []byte) (hc2.Frame, error)
+	OperatorMutationRegistered(context.Context, uint64, uint16, []byte, func(hc2.Frame) error) (hc2.Frame, error)
 	Closed() (bool, error)
 	Close() error
 }
@@ -62,6 +63,10 @@ func (t operatorTransport) Request(ctx context.Context, typ uint16, p []byte) (h
 }
 
 func (a *app) mutationRequest(ctx context.Context, c controlClient, typ uint16, p []byte) (hc2.Frame, error) {
+	return a.mutationRequestRegistered(ctx, c, typ, p, nil)
+}
+
+func (a *app) mutationRequestRegistered(ctx context.Context, c controlClient, typ uint16, p []byte, register func(hc2.Frame) error) (hc2.Frame, error) {
 	a.mu.Lock()
 	gen := a.leaseGeneration
 	valid := a.hc == c && !a.closing
@@ -69,7 +74,10 @@ func (a *app) mutationRequest(ctx context.Context, c controlClient, typ uint16, 
 	if !valid || gen == 0 {
 		return hc2.Frame{}, fmt.Errorf("FENCED: explicit operator admission required")
 	}
-	return c.OperatorMutation(ctx, gen, typ, p)
+	if register == nil {
+		return c.OperatorMutation(ctx, gen, typ, p)
+	}
+	return c.OperatorMutationRegistered(ctx, gen, typ, p, register)
 }
 
 func (a *app) callTool(ctx context.Context, name string, args []byte) (any, error) {
@@ -147,11 +155,7 @@ func (a *app) callTool(ctx context.Context, name string, args []byte) (any, erro
 	}
 	out, toolErr := a.dispatchTool(ctx, name, args)
 	releaseErr := a.releaseOperator(c)
-	if releaseErr != nil {
-		if result, ok := out.(map[string]any); ok {
-			result["operator_release"] = releaseErr.Error()
-		}
-	}
+	a.presentOperatorRelease(out, releaseErr)
 	return out, toolErr
 }
 
@@ -168,12 +172,20 @@ func (a *app) releaseOperator(c controlClient) error {
 	defer cancel()
 	st, err := c.OperatorStatus(ctx)
 	if err != nil {
+		a.recordOperatorRelease(gen, "error", 0, err.Error())
 		return err
 	}
 	if st.SessionState != hc2.OperatorOwner || st.LeaseGeneration != gen {
 		a.mu.Lock()
 		a.leaseGeneration = 0
 		a.mu.Unlock()
+		if st.SessionState == hc2.OperatorFenced || st.State == hc2.OperatorRecoveryRequired ||
+			st.SessionState == hc2.OperatorOwner || st.Generation < gen {
+			err := fmt.Errorf("FENCED/RECOVERY_REQUIRED: operator authority changed (state=%d session_state=%d blockers=0x%x)", st.State, st.SessionState, st.Blockers)
+			a.recordOperatorRelease(gen, "error", st.Blockers, err.Error())
+			return err
+		}
+		a.recordOperatorRelease(gen, "released", st.Blockers, "")
 		return nil
 	}
 	_, err = c.ReleaseOperator(ctx, gen)
@@ -181,10 +193,35 @@ func (a *app) releaseOperator(c controlClient) error {
 		a.mu.Lock()
 		a.leaseGeneration = 0
 		a.mu.Unlock()
+		a.recordOperatorRelease(gen, "released", 0, "")
 	} else {
 		var hcErr *hc2.Error
 		if errors.As(err, &hcErr) && hcErr.Code == hc2.ErrBusy {
 			err = fmt.Errorf("BUSY: safe operator release blocked (blockers=0x%x): %w", st.Blockers, err)
+			// ERROR has no binary blocker field. Recognize only the exact
+			// daemon diagnostic for pure RETIRING, then confirm current state.
+			// Unknown text/codes/bits or changed authority stay real errors.
+			if hcErr.Message == "operator denied code=6 blockers=0x4" {
+				current, checkErr := c.OperatorStatus(ctx)
+				a.mu.Lock()
+				pending := a.hc == c && a.leaseGeneration == gen && !a.closing
+				a.mu.Unlock()
+				if checkErr == nil && pending && current.SessionState == hc2.OperatorOwner &&
+					current.LeaseGeneration == gen && current.Flags == 0 &&
+					(current.State == hc2.OperatorOwned || current.State == hc2.OperatorYieldPending) &&
+					(current.Blockers == hc2.BlockRetiring || current.Blockers == 0) {
+					elapsed := a.recordOperatorRelease(gen, "deferred", hc2.BlockRetiring, err.Error())
+					if elapsed < operatorRetirementWarning {
+						err = &operatorReleaseDeferred{cause: err}
+					} else {
+						err = fmt.Errorf("RETIRING unresolved for %s; inspect lmux_status operator_lease; do not force unlock automatically: %w", elapsed.Round(time.Millisecond), err)
+					}
+				}
+			}
+		}
+		var deferred *operatorReleaseDeferred
+		if !errors.As(err, &deferred) {
+			a.recordOperatorRelease(gen, "error", st.Blockers, err.Error())
 		}
 		a.session.Journal("OPERATOR_RELEASE_BLOCKED", map[string]any{"blockers": st.Blockers, "message": err.Error()})
 	}

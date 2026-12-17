@@ -71,25 +71,26 @@ type Session struct {
 }
 
 type Command struct {
-	Token        string
-	ExecRef      uint64
-	TargetID     uint64
-	Kind         string
-	Argv         []string
-	CWD          string
-	State        string
-	OutputDone   bool
-	ExitCode     uint32
-	Signal       uint32
-	StartErrno   uint16
-	LostReason   string
-	Released     bool
-	Created      time.Time
-	LastVerified time.Time
-	Events       []Event
-	file         *os.File
-	path         string
-	bytes        int64
+	Token         string
+	InitialCursor string
+	ExecRef       uint64
+	TargetID      uint64
+	Kind          string
+	Argv          []string
+	CWD           string
+	State         string
+	OutputDone    bool
+	ExitCode      uint32
+	Signal        uint32
+	StartErrno    uint16
+	LostReason    string
+	Released      bool
+	Created       time.Time
+	LastVerified  time.Time
+	Events        []Event
+	file          *os.File
+	path          string
+	bytes         int64
 }
 
 type CommandSnapshot struct {
@@ -283,7 +284,7 @@ func (s *Session) NewCommand(argv []string, cwd string, execRef, targetID uint64
 	if err != nil {
 		return nil, err
 	}
-	c := &Command{Token: token, ExecRef: execRef, TargetID: targetID, Kind: kind, Argv: append([]string(nil), argv...), CWD: cwd, State: "STARTING", Created: time.Now(), file: f, path: path}
+	c := &Command{Token: token, InitialCursor: s.cursorFor(s.nextEvent + 1), ExecRef: execRef, TargetID: targetID, Kind: kind, Argv: append([]string(nil), argv...), CWD: cwd, State: "STARTING", Created: time.Now(), file: f, path: path}
 	s.commands[token] = c
 	s.JournalLocked("COMMAND_START", map[string]any{"cmd": token, "kind": kind, "argv": argv, "cwd": cwd})
 	return commandSnapshot(c), nil

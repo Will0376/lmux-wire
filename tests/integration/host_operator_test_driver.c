@@ -22,7 +22,18 @@ static uint8_t saved_reply[512];
 static size_t saved_reply_len;
 static struct v2_host *host;
 static int file_read_gate, fail_chown, corrupt_file_sha;
+static int retirement_gate;
 static void note(char c);
+
+int __real_v2_runtime_stream_state(struct v2_app *, uint64_t);
+int __wrap_v2_runtime_stream_state(struct v2_app *a, uint64_t id)
+{
+    /* Hold only the host's retirement observation. Real control replies and
+     * target RELEASE still run normally; no terminal evidence is fabricated. */
+    if (retirement_gate && host && id && id == host->exec_retiring_control_stream)
+        return LMUX2_STREAM_OPEN;
+    return __real_v2_runtime_stream_state(a, id);
+}
 
 int __real_fchown(int, uid_t, gid_t);
 int __wrap_fchown(int fd, uid_t uid, gid_t gid)
@@ -126,6 +137,25 @@ static void operator_test_tick(struct v2_app *a, struct v2_host *h,
         if (recv(command_fd, &c, 1, MSG_DONTWAIT) != 1)
             break;
         switch (c) {
+        case 'Y': retirement_gate = 1; note('y'); break;
+        case 'Z': retirement_gate = 0; note('z'); break;
+        case 'D': {
+            uint8_t p[1 + V2_HOST_STRUCTURED_MAX_EXECS * 64] = {'d'};
+            for (unsigned i = 0; i < V2_HOST_STRUCTURED_MAX_EXECS; i++) {
+                const struct v2_host_structured_exec *e = &h->structured_execs[i];
+                uint8_t *q = p + 1 + i * 64;
+                lmux_put_le64(q, e->used ? e->ref : 0);
+                lmux_put_le64(q + 8, e->owner_session);
+                lmux_put_le64(q + 16, e->exec_id);
+                lmux_put_le64(q + 24, e->active);
+                lmux_put_le64(q + 32, e->done);
+                lmux_put_le64(q + 40, e->process_terminal);
+                lmux_put_le64(q + 48, e->recovery_required);
+                lmux_put_le64(q + 56, e->debug_state);
+            }
+            if (send(command_fd, p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) _exit(96);
+            break;
+        }
         case 'G': control_gate = 1; note('g'); break;
         case 'P': control_gate = 2; partial_sent = 0; note('a'); break;
         case 'I': stdin_gate = 1; note('i'); break;

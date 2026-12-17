@@ -123,6 +123,13 @@ func (c *Client) ReleaseOperator(ctx context.Context, generation uint64) (Operat
 
 // OperatorMutation never acquires, renews or retries authority implicitly.
 func (c *Client) OperatorMutation(ctx context.Context, generation uint64, typ uint16, payload []byte) (Frame, error) {
+	return c.OperatorMutationRegistered(ctx, generation, typ, payload, nil)
+}
+
+// OperatorMutationRegistered binds a request-scoped local registrar to the
+// correlated reply, before subsequent asynchronous events can be dispatched.
+// It adds no wire field, authority or mutation retry.
+func (c *Client) OperatorMutationRegistered(ctx context.Context, generation uint64, typ uint16, payload []byte, register func(Frame) error) (Frame, error) {
 	if c.caps&CapOperator == 0 || !c.sessionBound {
 		return Frame{}, fmt.Errorf("HC2 session/operator capability required")
 	}
@@ -130,5 +137,5 @@ func (c *Client) OperatorMutation(ctx context.Context, generation uint64, typ ui
 	if err != nil {
 		return Frame{}, err
 	}
-	return c.Request(ctx, TypeOperatorMutation, p)
+	return c.request(ctx, TypeOperatorMutation, p, register)
 }

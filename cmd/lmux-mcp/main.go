@@ -41,6 +41,7 @@ type app struct {
 	operatorMu      sync.Mutex
 	leaseGeneration uint64
 	operatorWaiting bool
+	operatorRelease operatorReleaseDiagnostic
 	closing         bool
 	caps            uint32
 	execRefs        map[uint64]string
@@ -499,7 +500,7 @@ func (a *app) dispatchTool(ctx context.Context, name string, args json.RawMessag
 		if err := json.Unmarshal(args, &p); err != nil {
 			return nil, err
 		}
-		return a.toolCommandStart(p.Argv, p.CWD, p.Kind)
+		return a.toolCommandStart(ctx, p.Argv, p.CWD, p.Kind)
 	case "command_status":
 		var p struct {
 			CommandToken string `json:"command_token"`
@@ -910,7 +911,7 @@ func (a *app) toolStatus() (any, error) {
 	if caps&hc2.CapStatusDetail == 0 {
 		st.Observability = hc2.UnsupportedObservability(
 			"connected lmuxd does not advertise HC2 STATUS_DETAIL")
-		return st, nil
+		return a.statusWithOperator(st, c, caps), nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -925,7 +926,7 @@ func (a *app) toolStatus() (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode STATUS_DETAIL: %w", err)
 	}
-	return st, nil
+	return a.statusWithOperator(st, c, caps), nil
 }
 
 func (a *app) requestLegacyStatus() (hc2.Status, controlClient, uint32, error) {
@@ -1035,7 +1036,7 @@ func commandListResult(sessionID string, commands []mcpapp.CommandSnapshot,
 	}
 }
 
-func (a *app) toolCommandStart(argv []string, cwd string, kind string) (any, error) {
+func (a *app) toolCommandStart(ctx context.Context, argv []string, cwd string, kind string) (any, error) {
 	if len(argv) == 0 || !strings.HasPrefix(argv[0], "/") {
 		return nil, errors.New("argv[0] must be an absolute target path")
 	}
@@ -1067,9 +1068,35 @@ func (a *app) toolCommandStart(argv []string, cwd string, kind string) (any, err
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var fr hc2.Frame
+	var cmd *mcpapp.Command
+	register := func(reply hc2.Frame) error {
+		if reply.Type != hc2.TypeExecStarted {
+			return fmt.Errorf("unexpected response frame %d", reply.Type)
+		}
+		st, ok := hc2.DecodeExecState(reply.Payload)
+		if !ok || st.Ref == 0 {
+			return errors.New("bad EXEC_STARTED")
+		}
+		a.mu.Lock()
+		valid := a.hc == c && !a.closing && a.execRefs[st.Ref] == ""
+		a.mu.Unlock()
+		if !valid {
+			return errors.New("stale connection or duplicate EXEC_STARTED")
+		}
+		var err error
+		cmd, err = a.session.NewCommand(argv, cwd, st.Ref, st.TargetExecID, kind)
+		if err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.execRefs[st.Ref] = cmd.Token
+		a.mu.Unlock()
+		// Runs on the HC2 reader, before OUTPUT/DONE and before caller return.
+		return a.session.UpdateState(cmd.Token, st)
+	}
 	for {
 		classified, encodeErr := hc2.ClassifiedStartPayload(hc2.ExecOrdinary, [16]byte{}, p)
 		if encodeErr != nil {
@@ -1078,7 +1105,7 @@ func (a *app) toolCommandStart(argv []string, cwd string, kind string) (any, err
 		if caps&hc2.CapClassifiedExec == 0 {
 			return nil, errors.New("classified EXEC capability required")
 		}
-		fr, err = a.mutationRequest(ctx, c, hc2.TypeExecStartClassified, classified)
+		fr, err = a.mutationRequestRegistered(ctx, c, hc2.TypeExecStartClassified, classified, register)
 		if err == nil {
 			break
 		}
@@ -1096,20 +1123,11 @@ func (a *app) toolCommandStart(argv []string, cwd string, kind string) (any, err
 	if fr.Type != hc2.TypeExecStarted {
 		return nil, fmt.Errorf("unexpected response frame %d", fr.Type)
 	}
-	st, ok := hc2.DecodeExecState(fr.Payload)
-	if !ok || st.Ref == 0 {
-		return nil, errors.New("bad EXEC_STARTED")
+	if cmd == nil {
+		return nil, errors.New("EXEC_STARTED was not registered")
 	}
-	cmd, err := a.session.NewCommand(argv, cwd, st.Ref, st.TargetExecID, kind)
-	if err != nil {
-		return nil, err
-	}
-	a.mu.Lock()
-	a.execRefs[st.Ref] = cmd.Token
-	a.mu.Unlock()
-	_ = a.session.UpdateState(cmd.Token, st)
 	cmd, _ = a.session.Command(cmd.Token)
-	return map[string]any{"command_token": cmd.Token, "initial_cursor": a.session.InitialCursor(), "state": cmd.State, "kind": cmd.Kind}, nil
+	return map[string]any{"command_token": cmd.Token, "initial_cursor": cmd.InitialCursor, "state": cmd.State, "kind": cmd.Kind}, nil
 }
 
 func (a *app) toolDebugCapabilities() (any, error) {
@@ -1700,7 +1718,7 @@ type toolSpec struct {
 
 func tools() []toolSpec {
 	return []toolSpec{
-		tool("lmux_status", "Return structured lmuxd status.", map[string]any{"type": "object", "properties": map[string]any{}}),
+		tool("lmux_status", "Return structured lmuxd status, including operator_lease pending release and raw diagnostics.", map[string]any{"type": "object", "properties": map[string]any{}}),
 		tool("file_put", "Upload a local host file to the target using LMUX FILE. Optional request_token enables caller-known recovery.", fileToolSchema("local_source", "target_destination", false)),
 		tool("file_get", "Download a target file to a local host path using LMUX FILE. Optional request_token enables caller-known recovery.", fileToolSchema("target_source", "local_destination", false)),
 		tool("file_put_start", "Idempotently start a daemon-owned FILE upload using a caller-supplied request token.", fileToolSchema("local_source", "target_destination", true)),
@@ -1715,7 +1733,7 @@ func tools() []toolSpec {
 		tool("command_write_stdin", "Write bytes to command stdin using text or base64.", map[string]any{"type": "object", "properties": map[string]any{"command_token": map[string]any{"type": "string"}, "text": map[string]any{"type": "string"}, "base64": map[string]any{"type": "string"}}, "required": []string{"command_token"}}),
 		tool("command_close_stdin", "Close command stdin after accepted bytes drain.", schemaProps("command_token")),
 		tool("command_signal", "Send INT, TERM, KILL, or HUP to the command process group.", map[string]any{"type": "object", "properties": map[string]any{"command_token": map[string]any{"type": "string"}, "signal": map[string]any{"type": "string"}}, "required": []string{"command_token", "signal"}}),
-		tool("command_release", "Release command target metadata and host transcript.", schemaProps("command_token")),
+		tool("command_release", "Release command target metadata and host transcript. operator_release describes the separate lease: released, deferred (RETIRING; no force unlock required), or error. Inspect lmux_status.operator_lease if deferred retirement persists.", schemaProps("command_token")),
 		tool("debug_capabilities", "Return GDB debug configuration, limits, and LMUX self-debug restriction.", map[string]any{"type": "object", "properties": map[string]any{}}),
 		tool("debug_start", "Start a host GDB/MI debug session using target gdbserver stdio over structured EXEC.", map[string]any{"type": "object", "properties": map[string]any{"mode": enumSchema("attach", "launch"), "symbols": map[string]any{"type": "string"}, "pid": map[string]any{"type": "integer"}, "program": map[string]any{"type": "string"}, "args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "label": map[string]any{"type": "string"}, "remote_debug": enumSchema("off", "gdbserver", "gdb", "both")}, "required": []string{"mode", "symbols"}}),
 		tool("debug_list", "List active debug sessions.", map[string]any{"type": "object", "properties": map[string]any{}}),
