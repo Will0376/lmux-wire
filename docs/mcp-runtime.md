@@ -37,6 +37,9 @@ configured base/                     current UID, mode 0700
                     command-<token>.transcript
             debug/
                 d-<token>.sock      mode 0600
+    archive/                        current UID, mode 0700; outside instance quota
+        <UTC timestamp>-<random>/   mode 0700; one archival batch
+            <instance-id>/          original directory, atomically renamed
     owner.lock, current, sessions/   legacy state, if present: untouched
 ```
 
@@ -60,7 +63,9 @@ untrusted ownership and non-sticky writable ancestors, and validates lock type,
 ownership, link count and permissions. Sticky shared ancestors such as `/tmp`
 are allowed, but not a public base. Creation uses cryptographic randomness and
 exclusive atomic `mkdirat`; an existing identity is an error. A short creation
-lock has a one-second bounded wait; it never becomes a process singleton.
+lock has a one-second bounded wait; it never becomes a process singleton. It
+serializes retention checks, any archival, and creation/locking of the new
+instance. Candidate instance locks are always attempted without waiting.
 
 The instance directory remains open for its lifetime. Existing path-based
 journal/GDB code uses `/proc/<MCP-pid>/fd/<directory-fd>/...`, pinning operations
@@ -92,10 +97,53 @@ the in-memory visible events. Rotation touches only this instance's journal.
 All instances, including graceful exits and crashes, retain their diagnostic
 history. Automatic cross-instance deletion is intentionally absent: no recursive
 `RemoveAll`, PID guessing or stale-socket guessing. There is a hard limit of
-**64 retained instances per base** (including live instances). At that limit
-startup refuses *before creating another instance*, with an explicit retention
-diagnostic. This trades automated GC for conservative, bounded preservation.
-Legacy directories are outside this new quota and are never automatically GC'd.
+**64 instances in `instances/` per base** (including live instances). Below this
+limit startup preserves the window unchanged and creates a fresh instance.
+
+At or above the limit, startup automatically archives inactive instances while
+holding the exclusive `.instances.lock`. It inspects at most **64 candidates**
+from a bounded directory read (sorted by name within that batch), opening each
+directory with `O_DIRECTORY|O_NOFOLLOW` and its **existing** `instance.lock` with
+`O_NOFOLLOW|O_NONBLOCK`, without creating or recreating the lock. The candidate
+directory must belong to the current UID with mode 0700; the lock must be a
+current-UID regular file with mode 0600 and exactly one link. An exclusive,
+nonblocking `flock` is the **only** inactivity test. A busy lock is skipped with
+the entire instance left in place. Other lock errors, missing/unexpected locks,
+unsafe paths or permissions fail startup with an explicit archival diagnostic
+requiring manual inspection; they never trigger PID/socket inference.
+
+For each successfully locked candidate, startup keeps the lock open through an
+atomic `renameat2(RENAME_NOREPLACE)` into
+`archive/<UTC timestamp>-<128-bit random suffix>/<instance-id>`. The archive and
+batch are opened relative to pinned directory FDs with `O_DIRECTORY|O_NOFOLLOW`,
+must be current-UID owned and mode 0700, and are created lazily only when there
+is an inactive candidate. Existing archive directories with unsafe permissions
+are rejected, never silently chmodded. Immediately before moving, directory and
+lock names are rechecked against the pinned inodes, including type, ownership,
+permissions and link count; archive/batch names are likewise rechecked. No
+candidate contents or symlink targets inside it are traversed. A destination
+collision, cross-filesystem move or unsupported atomic rename fails explicitly;
+there is no copy or overwrite fallback.
+
+After the bounded pass startup recounts `instances/` before creating a fresh
+instance. If the window remains full (for example, all 64 locks are busy), it
+refuses with `runtime retention limit (64 instances): no room after bounded
+inactive archival`, stating that locked instances were skipped and manual
+inspection is required. A base populated externally beyond the supported bound
+can likewise need manual archival; startup does not perform an unbounded scan.
+If a pass fails after some successful moves, those moves remain in the archive;
+the error explicitly says earlier moves were retained. An empty batch can also
+remain after a failed move. Retrying never adopts or rewrites archived history;
+below the limit it performs no archival at all. Startup errors go to stderr and
+do not add output to the MCP protocol stream.
+
+This threshold-only policy avoids archival work on ordinary starts while
+reclaiming a full inactive window in one bounded pass. Archives are **outside
+the quota**, never read for restart/resume, and have no automatic size/age limit
+or deletion policy: diagnostic storage can grow and remains the owner's storage
+management responsibility. Any future automatic deletion requires a separate
+explicit policy/opt-in. Legacy directories are also outside this quota and are
+never moved, adopted or removed by automatic archival.
 
 Offline archival policy: stop launchers that can create MCP processes, stop the
 MCP processes for this base, exclusively lock the existing `.instances.lock`,
@@ -108,6 +156,10 @@ require manual inspection, never PID/socket inference. Do not copy/move live
 instances, unlink/recreate their lock files, or use a blanket recursive cleanup.
 Archive contents are diagnostic history only, never restart/resume authority.
 Archiving does not release daemon operations or operator blockers.
+The automatic threshold pass implements the same locking/path checks while
+launchers are running; the shared creation lock serializes cooperating starts,
+and live instances retain their lifetime locks. Offline archival remains the
+manual recovery procedure for unsafe/incomplete state or an overfilled window.
 
 ## Operator policy
 
@@ -147,7 +199,7 @@ logical session, release target EXECs, cancel FILEs or send GDB detach/kill to
 free the lease. Explicit owner-requested debug stop/detach remain separate tools.
 Linux parent-death SIGKILL contains a local GDB subprocess if its MCP is killed;
 it sends no target command. SIGKILL leaves its private socket directory/history
-for offline inspection; it cannot remove another instance's files.
+for inspection or later inactive archival; it cannot remove another instance's files.
 
 In-process HC2 reconnect reuses only the in-memory `hc2.Session`, restoring own
 EXEC/FILE observation, never replaying START. Cached local operator authority

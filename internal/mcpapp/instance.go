@@ -13,9 +13,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Retain diagnostic history, including crash history, without unbounded growth.
-// We deliberately never garbage-collect another instance. See host-control.md
-// for the offline archival policy when this bound is reached.
+// Bound the active retention window. Inactive history is moved, never deleted,
+// when this window fills. See docs/mcp-runtime.md for the archival policy.
 const MaxRuntimeInstances = 64
 
 // privateBase walks without following symlinks, including ancestor components.
@@ -96,6 +95,9 @@ func (m *Manager) startInstance() error {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	if err = recheckInode(int(base.Fd()), ".instances.lock", guard); err != nil {
+		return fmt.Errorf("unsafe instance creation lock: %w", err)
+	}
 	if err = unix.Mkdirat(int(base.Fd()), "instances", 0700); err != nil && err != unix.EEXIST {
 		return err
 	}
@@ -113,7 +115,20 @@ func (m *Manager) startInstance() error {
 		return err
 	}
 	if len(entries) >= MaxRuntimeInstances {
-		return fmt.Errorf("runtime retention limit (%d instances): archive inactive instances under exclusive instance.lock; legacy state is never removed", MaxRuntimeInstances)
+		if err = archiveInactive(base, instances, entries[:MaxRuntimeInstances]); err != nil {
+			return err
+		}
+		// Recount from the beginning, including entries outside the bounded scan.
+		if _, err = instances.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		entries, err = instances.ReadDir(MaxRuntimeInstances + 1)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if len(entries) >= MaxRuntimeInstances {
+			return fmt.Errorf("runtime retention limit (%d instances): no room after bounded inactive archival; locked instances were skipped; inspect instances/ and archive/ manually; legacy state is never removed", MaxRuntimeInstances)
+		}
 	}
 	var id [16]byte
 	if _, err = rand.Read(id[:]); err != nil {
